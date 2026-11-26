@@ -1,1 +1,283 @@
-# Solar-Sandbox
+# Solar Sandbox 🪐
+
+**A gravity playground for our solar system, built as cloud-native microservices.**
+
+Solar Sandbox lets you explore the solar system in a 360° 3D view and run "what if" experiments: drop in a
+second sun, make Jupiter ten times heavier, fling a rogue planet through the inner system, or speed up and slow
+down any planet while the simulation runs. Gravity is computed with a real N-body integrator, and you can save
+your scenarios and load them later.
+
+Behind the 3D view is a set of microservices (Node.js and Python) talking over REST, WebSockets and Kafka. They
+run in Docker containers on Kubernetes (Amazon EKS), with access control, per-endpoint usage statistics,
+Prometheus/Grafana monitoring and a load-testing tool to demonstrate scaling.
+
+---
+
+## Contents
+1. [Features](#features)
+2. [Architecture](#architecture)
+3. [Run it locally](#run-it-locally-docker)
+4. [Deploy to AWS (EKS)](#deploy-to-aws-eks)
+5. [API documentation](#api-documentation)
+6. [Example use cases](#example-use-cases)
+7. [Testing, load testing and monitoring](#testing-load-testing-and-monitoring)
+8. [Project structure](#project-structure)
+
+---
+
+## Features
+
+| | |
+|---|---|
+| **360° 3D view** | Three.js scene: drag to rotate, scroll to zoom, right-drag to pan, click a body to inspect or follow it |
+| **Real physics** | N-body gravity (velocity Verlet integrator), real planet masses, distances and orbital tilts; Earth takes 365 days to orbit |
+| **Experiments** | Add planets, asteroids, comets, stars or black holes on circular, falling, escaping or backwards orbits; change mass or speed mid-run |
+| **Collisions** | Bodies that touch merge (momentum is conserved) and a collision event is broadcast |
+| **Presets** | Real solar system, heavy Jupiter (10x), binary suns, rogue planet fly-through |
+| **Saved scenarios** | Save, share publicly, load and delete your own setups (PostgreSQL) |
+| **Accounts and access control** | Register/login with JWT; user and admin roles; per-user rate limiting; internal services reject anything that doesn't come through the gateway |
+| **Usage statistics** | Every endpoint call is recorded (latency, status, user) through Kafka; admins see count, errors and avg/p50/p95/p99 latency per endpoint |
+| **Scalable** | Physics service is stateless, with a Kubernetes HorizontalPodAutoscaler from 2 to 10 pods |
+| **Monitoring** | `/metrics` on every service, Prometheus scraping and a Grafana dashboard |
+
+## Architecture
+
+```
+                 Browser (Three.js 360° view)
+                     │  REST /api/*        WebSocket /api/stream
+                     ▼
+        ┌──────────────────────────────┐
+        │  gateway  (Node.js)          │  JWT auth · roles · rate limit · usage logging
+        │  serves the frontend         │  only public service (AWS Load Balancer)
+        └──┬─────────┬──────────┬──────┘
+           │         │          │ (x-internal-token + user headers)
+     ┌─────▼───┐ ┌───▼──────┐ ┌─▼──────────┐       ┌──────────────┐
+     │scenarios│ │simulation│◄┤  realtime  │       │    stats     │
+     │ Python  │ │ Python   │ │  Node.js   │       │   Node.js    │
+     │ + Postgres│ NumPy   │ │ live WS    │       │ /stats admin │
+     └─────────┘ └──────────┘ │ sessions   │       └──────▲───────┘
+                  stateless,  └─────┬──────┘              │
+                  autoscaled        │ sim-events          │ consumes
+                                    ▼                     │
+          gateway ── usage-events ──► ┌────────────────┐ ─┘
+                                      │  Kafka (KRaft) │
+                                      └────────────────┘
+```
+
+| Service | Language | Responsibility | Endpoints (internal) |
+|---|---|---|---|
+| **gateway** | Node.js | Entry point. Serves the UI, register/login (JWT), checks token and role on every call, rate-limits, proxies to internal services, publishes a usage event for every request | `/api/*`, `/health`, `/metrics` |
+| **simulation** | Python (Starlette + NumPy) | **Stateless** N-body physics: advances any set of bodies by N steps. Presets. Any replica can answer any request, so it scales horizontally | `/presets`, `/presets/{name}`, `/step` |
+| **realtime** | Node.js (ws) | One live session per WebSocket. Holds bodies/time/speed, asks *simulation* to advance about 20x per second, streams frames, applies commands (add/update/remove) between frames, publishes simulation events | `/stream` (WS), `/sessions` |
+| **scenarios** | Python (Starlette) + PostgreSQL | Save/list/load/update/delete scenarios with owner and public/private checks | `/scenarios`, `/scenarios/{id}` |
+| **stats** | Node.js | Consumes `usage-events` and `sim-events` from Kafka, aggregates per-endpoint statistics (count, errors, avg/p50/p95/p99/max latency, status codes, requests per minute, top users) | `/stats`, `/usage/recent`, `/events` |
+| **postgres** | – | Users (gateway) and scenarios | |
+| **kafka** | – | Topics `usage-events`, `sim-events` | |
+
+**Access control, in layers**
+1. Every `/api` endpoint except register/login needs a valid, unexpired JWT (HMAC-SHA256 signed).
+2. Admin endpoints (`/api/admin/*`) also need the `admin` role.
+3. Per-user rate limit (`RATE_LIMIT_PER_MIN`, default 6000).
+4. Internal services only accept requests carrying the shared `INTERNAL_TOKEN`, so they can't be called directly even from inside the cluster without it. Scenarios also enforce ownership, and stats re-checks the admin role.
+
+**Why the physics service is stateless.** Live sessions need state, but state makes scaling hard. So the state lives in
+*realtime* (each WebSocket stays on one pod), and the heavy maths lives in *simulation*, which keeps nothing between
+requests. Kubernetes can then add or remove simulation pods freely, and the load balancer spreads frames across them.
+
+## Run it locally (Docker)
+
+Requirements: [Docker Desktop](https://www.docker.com/products/docker-desktop/).
+
+```bash
+git clone https://github.com/singhjas-hub/Solar-Sandbox.git
+cd Solar-Sandbox
+docker compose up --build
+```
+
+Open **http://localhost:8080**, create an account, and the solar system starts running.
+Log in as `admin` / `admin123` to see the **Admin stats** button. Change the secrets with a `.env` file (copy `.env.example`).
+
+With monitoring: `docker compose --profile monitoring up --build`. Grafana is at http://localhost:3000 (dashboard
+"Solar Sandbox") and Prometheus at http://localhost:9090.
+
+<details>
+<summary>Running without Docker (for development)</summary>
+
+Each service also runs on its own. Without `KAFKA_BROKERS`, usage events are sent to the stats service over HTTP;
+without `DATABASE_URL`, scenarios use SQLite and users are kept in memory.
+
+```bash
+export INTERNAL_TOKEN=dev STATS_URL=http://localhost:8103
+(cd services/simulation && pip install -r requirements.txt && uvicorn app.main:app --port 8101) &
+(cd services/scenarios  && pip install -r requirements.txt && uvicorn app.main:app --port 8102) &
+(cd services/stats    && npm install && PORT=8103 node src/server.js) &
+(cd services/realtime && npm install && PORT=8104 node src/server.js) &
+(cd services/gateway  && npm install && PORT=8080 node src/server.js)
+```
+</details>
+
+## Deploy to AWS (EKS)
+
+Tools needed: AWS CLI (configured with `aws configure`), `eksctl`, `kubectl`, Docker.
+
+```powershell
+# 1. Create the cluster (15-20 minutes): 2 x t3.medium nodes, EBS driver and metrics-server add-ons
+eksctl create cluster -f k8s/eks-cluster.yaml
+
+# 2. (Recommended) set real secrets in k8s/00-namespace-config.yaml
+
+# 3. Build all images, push them to ECR and apply the manifests
+.\scripts\deploy-aws.ps1 -Region us-east-1          # Windows PowerShell
+./scripts/deploy-aws.sh us-east-1                    # macOS / Linux / Git Bash
+
+# 4. When EXTERNAL-IP shows a hostname, open http://<that-hostname>
+kubectl -n solar-sandbox get pods,svc,hpa
+```
+
+Watch the autoscaler during a load test: `kubectl -n solar-sandbox get hpa -w`.
+
+> **Cost warning:** EKS bills about $0.10/hour for the control plane plus the EC2 nodes. Delete everything when you're done:
+> `eksctl delete cluster -f k8s/eks-cluster.yaml`.
+>
+> If your account can't create EKS clusters (some AWS Academy/Learner Lab accounts can't), the same manifests work on
+> k3s running on one EC2 instance (`curl -sfL https://get.k3s.io | sh -`). Push the images to ECR or Docker Hub the same way.
+
+## API documentation
+
+Base URL: `http://localhost:8080` locally, or the load balancer hostname on AWS. All bodies are JSON.
+Send the token as `Authorization: Bearer <token>`.
+
+**Units:** distance in AU (Earth-Sun distance), time in days, mass in solar masses (Earth = 3.003e-6), radius in km.
+
+### Auth
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| POST | `/api/auth/register` | public | `{"username","password"}` → `201 {"token","username","role"}`; `409` if taken |
+| POST | `/api/auth/login` | public | `{"username","password"}` → `200 {"token",...}`; `401` if wrong |
+| GET | `/api/auth/me` | user | Current user and token expiry |
+
+### Simulation
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| GET | `/api/presets` | user | List of preset scenarios |
+| GET | `/api/presets/{id}` | user | Bodies for a preset (`solar-system`, `heavy-jupiter`, `binary-suns`, `rogue-planet`) |
+| POST | `/api/simulate/step` | user | Advance bodies: `{"bodies":[...], "dt":1, "steps":365, "collisions":true, "include_energy":false}` → `{"bodies","events","elapsed_days","compute_ms","pod"}`. Max 200 bodies, 5000 steps. `422` on invalid input |
+
+A **body** looks like this:
+```json
+{"name":"Earth","type":"planet","mass":3.003e-6,"radius":6371,"color":"#3d7bd9",
+ "x":1.0,"y":0,"z":0,"vx":0,"vy":0.0172,"vz":0}
+```
+`type` is one of `star`, `planet`, `moon`, `asteroid`, `comet`, `blackhole`.
+
+### Scenarios
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| GET | `/api/scenarios` | user | Your scenarios plus public ones (admins see all) |
+| POST | `/api/scenarios` | user | `{"name","description","public":false,"bodies":[...]}` → `201` |
+| GET | `/api/scenarios/{id}` | owner, or anyone if public | Full scenario with bodies |
+| PUT | `/api/scenarios/{id}` | owner/admin | Replace name/description/public/bodies |
+| DELETE | `/api/scenarios/{id}` | owner/admin | `204` |
+
+### Live stream (WebSocket)
+`ws://<host>/api/stream?token=<jwt>`. The server sends `hello`, then a `frame` about 20 times per second:
+```json
+{"type":"frame","t":412.5,"running":true,"daysPerSecond":30,"bodies":[...],"events":[],"compute_ms":3.1}
+```
+Commands the client can send:
+```json
+{"type":"load","preset":"solar-system"}      {"type":"load","bodies":[...]}
+{"type":"play"}   {"type":"pause"}            {"type":"speed","daysPerSecond":100}
+{"type":"add","body":{...}}                   {"type":"remove","name":"Mars"}
+{"type":"update","name":"Jupiter","changes":{"mass":0.00954}}
+{"type":"update","name":"Earth","changes":{"velocityScale":1.2}}
+{"type":"collisions","enabled":false}
+```
+The server also pushes `{"type":"event","event":{...}}` for collisions and changes, and `{"type":"error","error":"..."}`.
+
+### Admin (role `admin`)
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/admin/stats` | **Usage statistics per endpoint**: count, errors, error rate, avg/min/p50/p95/p99/max latency (ms), status codes, last call; plus total requests, requests per minute and top users |
+| GET | `/api/admin/usage?limit=50` | Most recent individual requests |
+| GET | `/api/admin/events?limit=50` | Recent simulation events (collisions, bodies added/changed) |
+| GET | `/api/admin/sessions` | Live simulation sessions on a realtime pod |
+| GET | `/api/admin/health` | Up/down and response time of every service |
+
+Every service also exposes `GET /health` and `GET /metrics` (Prometheus format).
+
+## Example use cases
+
+The examples use bash/Git Bash syntax. In PowerShell, use `curl.exe` and escape the quotes, or use `Invoke-RestMethod`.
+
+**1. Log in and see what happens to Earth after one year**
+```bash
+TOKEN=$(curl -s -X POST localhost:8080/api/auth/register -H 'content-type: application/json' \
+  -d '{"username":"astro","password":"orbit123"}' | python -c "import sys,json;print(json.load(sys.stdin)['token'])")
+
+curl -s localhost:8080/api/presets/solar-system -H "Authorization: Bearer $TOKEN" > solar.json
+python -c "import json;b=json.load(open('solar.json'))['bodies'];print(json.dumps({'bodies':b,'dt':1,'steps':365}))" > req.json
+curl -s -X POST localhost:8080/api/simulate/step -H "Authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d @req.json | python -m json.tool | head -30
+```
+
+**2. Save a "two suns" experiment and share it**
+```bash
+curl -s -X POST localhost:8080/api/scenarios -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"name":"Two suns","public":true,"bodies":[
+        {"name":"Sun A","type":"star","mass":0.5,"radius":696340,"x":-0.15,"y":0,"vx":0,"vy":-0.0157},
+        {"name":"Sun B","type":"star","mass":0.5,"radius":500000,"x":0.15,"y":0,"vx":0,"vy":0.0157},
+        {"name":"Earth","mass":3e-6,"radius":6371,"x":1.5,"y":0,"vx":0,"vy":0.0140}]}'
+```
+
+**3. In the browser:** pick "A rogue gas giant passes through the solar system", press Play, set the speed to about 300
+days/s and watch the orbits scatter. Click Jupiter, press **x10** and see how the asteroid you added reacts.
+
+**4. As admin:** `curl -s localhost:8080/api/admin/stats -H "Authorization: Bearer $ADMIN_TOKEN"` returns the
+per-endpoint statistics, the same data as the **Admin stats** window in the UI.
+
+## Testing, load testing and monitoring
+
+| What | Command |
+|---|---|
+| Physics unit tests (orbit period, energy conservation, collisions) | `cd services/simulation && pytest -q` |
+| End-to-end test of the running system (28 checks: auth, access control, physics, scenarios, WebSocket, admin stats) | `node tests/e2e.mjs http://localhost:8080` |
+| Load test: ramps concurrent users, records latency, saves CSV and chart | `python loadtest/loadtest.py --url http://localhost:8080 --levels 1,5,10,25,50 --duration 20` |
+| Locust (off-the-shelf alternative with a web UI) | `pip install locust && locust -f loadtest/locustfile.py --host http://localhost:8080` |
+| Live dashboards | `docker compose --profile monitoring up` → Grafana at http://localhost:3000 |
+
+`loadtest.py` writes `loadtest/results/<time>/summary.csv`, `requests.csv` and `latency.png`, and reports how many
+different simulation pods answered, which shows load balancing across replicas. To show scaling, run it against EKS
+with `--levels 1,10,25,50,100,150` while `kubectl get hpa -w` shows pods being added, then compare with
+`kubectl scale deployment simulation --replicas=1` and the HPA removed.
+
+## Project structure
+
+```
+frontend/              Three.js single-page app (served by the gateway)
+services/
+  gateway/             Node.js: auth, access control, proxy, usage events
+  realtime/            Node.js: WebSocket live sessions
+  stats/               Node.js: Kafka consumer + admin statistics
+  simulation/          Python: N-body physics (+ pytest tests)
+  scenarios/           Python: saved scenarios (PostgreSQL / SQLite)
+k8s/                   Kubernetes manifests (+ eksctl cluster config, HPAs)
+monitoring/            Prometheus config + Grafana dashboard
+loadtest/              Load test script and Locust file
+scripts/               Build-push-deploy scripts for AWS
+tests/e2e.mjs          End-to-end test through the gateway
+docker-compose.yml     Whole stack locally
+```
+
+## Configuration
+
+| Variable | Used by | Default |
+|---|---|---|
+| `INTERNAL_TOKEN` | all | (none = internal checks off) |
+| `JWT_SECRET`, `TOKEN_TTL_SECONDS` | gateway | dev secret, 8 h |
+| `ADMIN_USERNAME`, `ADMIN_PASSWORD` | gateway | `admin` / `admin123` |
+| `RATE_LIMIT_PER_MIN` | gateway | 6000 (0 = off) |
+| `DATABASE_URL` | gateway, scenarios | in-memory / SQLite |
+| `KAFKA_BROKERS` | gateway, realtime, stats | HTTP fallback to stats |
+| `FPS`, `MAX_SESSIONS` | realtime | 20, 200 |
+| `WORKERS` | simulation | 2 |
