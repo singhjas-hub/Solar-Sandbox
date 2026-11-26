@@ -1,0 +1,104 @@
+# Run the whole app locally:   docker compose up --build
+# Then open http://localhost:8080
+# With Prometheus + Grafana too: docker compose --profile monitoring up --build
+x-common-env: &common-env
+  INTERNAL_TOKEN: ${INTERNAL_TOKEN:-change-this-internal-token}
+  KAFKA_BROKERS: kafka:9092
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: solarsandbox
+      POSTGRES_USER: solar
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-solarpass}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U solar -d solarsandbox"]
+      interval: 3s
+      retries: 20
+
+  kafka:
+    image: apache/kafka:3.8.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+
+  simulation:
+    build: ./services/simulation
+    environment:
+      <<: *common-env
+      WORKERS: 2
+    deploy:
+      replicas: 2   # two copies behind Docker's built-in load balancing
+
+  scenarios:
+    build: ./services/scenarios
+    environment:
+      <<: *common-env
+      DATABASE_URL: postgresql://solar:${POSTGRES_PASSWORD:-solarpass}@postgres:5432/solarsandbox
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  stats:
+    build: ./services/stats
+    environment: *common-env
+    depends_on: [kafka]
+
+  realtime:
+    build: ./services/realtime
+    environment:
+      <<: *common-env
+      SIMULATION_URL: http://simulation:8000
+    depends_on: [kafka, simulation]
+
+  gateway:
+    build:
+      context: .
+      dockerfile: services/gateway/Dockerfile
+    ports: ["8080:8080"]
+    environment:
+      <<: *common-env
+      JWT_SECRET: ${JWT_SECRET:-change-this-jwt-secret}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
+      DATABASE_URL: postgresql://solar:${POSTGRES_PASSWORD:-solarpass}@postgres:5432/solarsandbox
+      SIMULATION_URL: http://simulation:8000
+      SCENARIOS_URL: http://scenarios:8000
+      STATS_URL: http://stats:8000
+      REALTIME_URL: http://realtime:8000
+    depends_on:
+      postgres: { condition: service_healthy }
+      kafka: { condition: service_started }
+
+  # ---- optional monitoring (docker compose --profile monitoring up) ----
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    profiles: [monitoring]
+    volumes: [./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro]
+    ports: ["9090:9090"]
+
+  grafana:
+    image: grafana/grafana:11.3.1
+    profiles: [monitoring]
+    ports: ["3000:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+
+volumes:
+  pgdata:

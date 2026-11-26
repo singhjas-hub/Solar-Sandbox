@@ -1,0 +1,9 @@
+node_modules/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+*.db
+loadtest/results/
+k8s/rendered/
+.venv/
