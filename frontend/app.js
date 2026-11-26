@@ -77,6 +77,8 @@ function visualRadius(b) {
 
 // ------------------------------------------------------------------ bodies in the scene
 const visuals = new Map(); // name -> { group, mesh, label, trail, prev, curr }
+const state = { ws: null, t: 0, running: false, preset: "solar-system" };
+let selected = null, following = false; // declared before the render loop starts
 let lastBodies = [];
 let frameTime = 0, frameInterval = 50;
 
@@ -187,7 +189,6 @@ function animate() {
 animate();
 
 // ------------------------------------------------------------------ selecting bodies
-let selected = null, following = false;
 const raycaster = new THREE.Raycaster(), pointer = new THREE.Vector2();
 let downAt = null;
 renderer.domElement.addEventListener("pointerdown", (e) => (downAt = [e.clientX, e.clientY]));
@@ -227,7 +228,6 @@ function updateInspector() {
 const fmt = (x) => (Math.abs(x) >= 1e5 || (Math.abs(x) < 0.01 && x !== 0) ? x.toExponential(2) : +x.toPrecision(4)).toLocaleString();
 
 // ------------------------------------------------------------------ WebSocket session
-const state = { ws: null, t: 0, running: false, preset: "solar-system" };
 
 function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
