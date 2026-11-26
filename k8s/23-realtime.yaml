@@ -1,0 +1,49 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: realtime, namespace: solar-sandbox, labels: { app: realtime } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: realtime } }
+  template:
+    metadata:
+      labels: { app: realtime }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "8000", prometheus.io/path: /metrics }
+    spec:
+      containers:
+        - name: realtime
+          image: IMAGE_REGISTRY/solar-sandbox-realtime:IMAGE_TAG
+          imagePullPolicy: Always
+          ports: [{ containerPort: 8000 }]
+          env:
+            - name: INTERNAL_TOKEN
+              valueFrom: { secretKeyRef: { name: solar-secrets, key: INTERNAL_TOKEN } }
+            - name: KAFKA_BROKERS
+              valueFrom: { configMapKeyRef: { name: solar-config, key: KAFKA_BROKERS } }
+            - name: SIMULATION_URL
+              valueFrom: { configMapKeyRef: { name: solar-config, key: SIMULATION_URL } }
+            - { name: PORT, value: "8000" }
+          readinessProbe: { httpGet: { path: /health, port: 8000 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /health, port: 8000 }, initialDelaySeconds: 20, periodSeconds: 10 }
+          resources:
+            requests: { cpu: 150m, memory: 128Mi }
+            limits: { cpu: 1000m, memory: 512Mi }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: realtime, namespace: solar-sandbox }
+spec:
+  type: ClusterIP
+  selector: { app: realtime }
+  ports: [{ port: 8000, targetPort: 8000 }]
+---
+# Adds pods when average CPU passes 70% (needs metrics-server, see README)
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: { name: realtime, namespace: solar-sandbox }
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: realtime }
+  minReplicas: 1
+  maxReplicas: 4
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: 70 } }

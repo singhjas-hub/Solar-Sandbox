@@ -1,0 +1,35 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: scenarios, namespace: solar-sandbox, labels: { app: scenarios } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: scenarios } }
+  template:
+    metadata:
+      labels: { app: scenarios }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "8000", prometheus.io/path: /metrics }
+    spec:
+      containers:
+        - name: scenarios
+          image: IMAGE_REGISTRY/solar-sandbox-scenarios:IMAGE_TAG
+          imagePullPolicy: Always
+          ports: [{ containerPort: 8000 }]
+          env:
+            - name: INTERNAL_TOKEN
+              valueFrom: { secretKeyRef: { name: solar-secrets, key: INTERNAL_TOKEN } }
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: solar-secrets, key: DATABASE_URL } }
+            - { name: PORT, value: "8000" }
+          readinessProbe: { httpGet: { path: /health, port: 8000 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /health, port: 8000 }, initialDelaySeconds: 20, periodSeconds: 10 }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: scenarios, namespace: solar-sandbox }
+spec:
+  type: ClusterIP
+  selector: { app: scenarios }
+  ports: [{ port: 8000, targetPort: 8000 }]

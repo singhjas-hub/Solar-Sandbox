@@ -1,0 +1,63 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: gateway, namespace: solar-sandbox, labels: { app: gateway } }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: gateway } }
+  template:
+    metadata:
+      labels: { app: gateway }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "8080", prometheus.io/path: /metrics }
+    spec:
+      containers:
+        - name: gateway
+          image: IMAGE_REGISTRY/solar-sandbox-gateway:IMAGE_TAG
+          imagePullPolicy: Always
+          ports: [{ containerPort: 8080 }]
+          env:
+            - name: INTERNAL_TOKEN
+              valueFrom: { secretKeyRef: { name: solar-secrets, key: INTERNAL_TOKEN } }
+            - name: JWT_SECRET
+              valueFrom: { secretKeyRef: { name: solar-secrets, key: JWT_SECRET } }
+            - name: ADMIN_USERNAME
+              valueFrom: { secretKeyRef: { name: solar-secrets, key: ADMIN_USERNAME } }
+            - name: ADMIN_PASSWORD
+              valueFrom: { secretKeyRef: { name: solar-secrets, key: ADMIN_PASSWORD } }
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: solar-secrets, key: DATABASE_URL } }
+            - name: KAFKA_BROKERS
+              valueFrom: { configMapKeyRef: { name: solar-config, key: KAFKA_BROKERS } }
+            - name: SIMULATION_URL
+              valueFrom: { configMapKeyRef: { name: solar-config, key: SIMULATION_URL } }
+            - name: SCENARIOS_URL
+              valueFrom: { configMapKeyRef: { name: solar-config, key: SCENARIOS_URL } }
+            - name: STATS_URL
+              valueFrom: { configMapKeyRef: { name: solar-config, key: STATS_URL } }
+            - name: REALTIME_URL
+              valueFrom: { configMapKeyRef: { name: solar-config, key: REALTIME_URL } }
+            - { name: PORT, value: "8080" }
+          readinessProbe: { httpGet: { path: /health, port: 8080 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /health, port: 8080 }, initialDelaySeconds: 20, periodSeconds: 10 }
+          resources:
+            requests: { cpu: 150m, memory: 128Mi }
+            limits: { cpu: 1000m, memory: 512Mi }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: gateway, namespace: solar-sandbox }
+spec:
+  type: LoadBalancer
+  selector: { app: gateway }
+  ports: [{ port: 80, targetPort: 8080 }]
+---
+# Adds pods when average CPU passes 70% (needs metrics-server, see README)
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: { name: gateway, namespace: solar-sandbox }
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: gateway }
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: 70 } }

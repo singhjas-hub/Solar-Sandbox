@@ -1,0 +1,46 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: simulation, namespace: solar-sandbox, labels: { app: simulation } }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: simulation } }
+  template:
+    metadata:
+      labels: { app: simulation }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "8000", prometheus.io/path: /metrics }
+    spec:
+      containers:
+        - name: simulation
+          image: IMAGE_REGISTRY/solar-sandbox-simulation:IMAGE_TAG
+          imagePullPolicy: Always
+          ports: [{ containerPort: 8000 }]
+          env:
+            - name: INTERNAL_TOKEN
+              valueFrom: { secretKeyRef: { name: solar-secrets, key: INTERNAL_TOKEN } }
+            - { name: WORKERS, value: "1" }
+            - { name: PORT, value: "8000" }
+          readinessProbe: { httpGet: { path: /health, port: 8000 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /health, port: 8000 }, initialDelaySeconds: 20, periodSeconds: 10 }
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { cpu: 1000m, memory: 512Mi }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: simulation, namespace: solar-sandbox }
+spec:
+  type: ClusterIP
+  selector: { app: simulation }
+  ports: [{ port: 8000, targetPort: 8000 }]
+---
+# Adds pods when average CPU passes 60% (needs metrics-server, see README)
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: { name: simulation, namespace: solar-sandbox }
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: simulation }
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: 60 } }

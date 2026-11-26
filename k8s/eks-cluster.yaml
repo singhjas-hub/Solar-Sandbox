@@ -1,0 +1,19 @@
+# Creates the EKS cluster:  eksctl create cluster -f k8s/eks-cluster.yaml   (about 15-20 min)
+# Delete it when done:      eksctl delete cluster -f k8s/eks-cluster.yaml   (EKS bills by the hour!)
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+metadata:
+  name: solar-sandbox
+  region: us-east-1
+iam:
+  withOIDC: true
+managedNodeGroups:
+  - name: workers
+    instanceType: t3.medium
+    desiredCapacity: 2
+    minSize: 2
+    maxSize: 4
+addons:
+  - name: aws-ebs-csi-driver        # lets the Postgres PersistentVolumeClaim get an EBS disk
+    wellKnownPolicies: { ebsCSIController: true }
+  - name: metrics-server            # needed by the HorizontalPodAutoscalers
