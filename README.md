@@ -1,4 +1,4 @@
-# Solar Sandbox 🪐
+# Solar Sandbox 
 
 **A gravity playground for our solar system, built as cloud-native microservices.**
 
