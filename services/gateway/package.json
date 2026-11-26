@@ -1,0 +1,9 @@
+{
+  "name": "solar-sandbox-gateway",
+  "version": "1.0.0",
+  "description": "API gateway: auth, access control, routing, usage logging",
+  "main": "src/server.js",
+  "scripts": { "start": "node src/server.js" },
+  "dependencies": { "kafkajs": "^2.2.4", "pg": "^8.13.1" },
+  "license": "MIT"
+}
