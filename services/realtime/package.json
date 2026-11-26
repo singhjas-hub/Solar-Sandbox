@@ -1,0 +1,9 @@
+{
+  "name": "solar-sandbox-realtime",
+  "version": "1.0.0",
+  "description": "Realtime WebSocket sessions for live simulations",
+  "main": "src/server.js",
+  "scripts": { "start": "node src/server.js" },
+  "dependencies": { "kafkajs": "^2.2.4", "ws": "^8.18.0" },
+  "license": "MIT"
+}
