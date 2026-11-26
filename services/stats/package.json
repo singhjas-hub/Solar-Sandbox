@@ -1,0 +1,9 @@
+{
+  "name": "solar-sandbox-stats",
+  "version": "1.0.0",
+  "description": "Usage statistics consumer and admin stats API",
+  "main": "src/server.js",
+  "scripts": { "start": "node src/server.js" },
+  "dependencies": { "kafkajs": "^2.2.4" },
+  "license": "MIT"
+}
