@@ -103,15 +103,15 @@ function beltModel(body) {
     beltMaterial = new THREE.MeshStandardMaterial({ color: 0x9a9088, roughness: 1, flatShading: true });
     loadTexture("2k_ceres_fictional.jpg", (t) => { beltMaterial.map = t; beltMaterial.color.set(0xcfc6bb); beltMaterial.needsUpdate = true; });
   }
-  const root = new THREE.Group(), tiltGroup = new THREE.Group();
+  const root = new THREE.Group(), stretch = new THREE.Group(), tiltGroup = new THREE.Group();
   const mesh = new THREE.Mesh(beltGeometry, beltMaterial);
   mesh.userData.name = body.name;
   mesh.rotation.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
-  tiltGroup.add(mesh); root.add(tiltGroup);
+  tiltGroup.add(mesh); stretch.add(tiltGroup); root.add(stretch);
   // a faint dot that stays visible from far away, so the belt reads as a band of rocks
   root.add(beltDot());
   const spin = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5);
-  return { root, mesh, tiltGroup, update(dt) { mesh.rotation.x += spin.x * dt; mesh.rotation.y += spin.y * dt; }, dispose() {} };
+  return { root, stretch, mesh, tiltGroup, update(dt) { mesh.rotation.x += spin.x * dt; mesh.rotation.y += spin.y * dt; }, dispose() {} };
 }
 
 let dotGeometry = null, dotMaterial = null;
@@ -126,6 +126,72 @@ function beltDot() {
   return p;
 }
 
+// Fragments (from spaghettification) and impact debris: small glowing blobs, cheap to draw
+const pieceGeometry = new THREE.IcosahedronGeometry(1, 1);
+const pieceMaterials = new Map();
+function pieceModel(body) {
+  const key = `${body.type}:${body.color}`;
+  if (!pieceMaterials.has(key)) {
+    const c = new THREE.Color(body.color);
+    pieceMaterials.set(key, new THREE.MeshBasicMaterial({ color: body.type === "debris" ? new THREE.Color(0xffb070) : c.clone().lerp(new THREE.Color(0xffc080), 0.35) }));
+  }
+  const root = new THREE.Group(), stretch = new THREE.Group(), tiltGroup = new THREE.Group();
+  const mesh = new THREE.Mesh(pieceGeometry, pieceMaterials.get(key));
+  mesh.userData.name = body.name;
+  tiltGroup.add(mesh); stretch.add(tiltGroup); root.add(stretch);
+  const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: getGlowTexture(), color: body.type === "debris" ? 0xff9040 : new THREE.Color(body.color).lerp(new THREE.Color(0xffaa55), 0.5),
+    transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending, depthWrite: false }));
+  glow.scale.setScalar(4);
+  tiltGroup.add(glow);
+  return { root, stretch, mesh, tiltGroup, update() {}, dispose() { glow.material.dispose(); } };
+}
+
+// Black hole: a perfectly black event horizon, a thin bright photon ring around it and a hot,
+// glowing accretion disk (white-blue near the hole, orange-red further out) that spins.
+function blackHoleModel(body) {
+  const root = new THREE.Group(), stretch = new THREE.Group(), tiltGroup = new THREE.Group();
+  stretch.add(tiltGroup); root.add(stretch);
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 64, 32), new THREE.MeshBasicMaterial({ color: 0x000000 }));
+  mesh.userData.name = body.name;
+  tiltGroup.add(mesh);
+  const diskMat = new THREE.ShaderMaterial({
+    uniforms: { time: { value: 0 } },
+    vertexShader: `#include <common>
+      #include <logdepthbuf_pars_vertex>
+      varying vec2 vPos;
+      void main() { vPos = position.xy; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        #include <logdepthbuf_vertex>
+      }`,
+    fragmentShader: `#include <logdepthbuf_pars_fragment>
+      uniform float time; varying vec2 vPos;
+      void main() {
+        #include <logdepthbuf_fragment>
+        float r = length(vPos);                       // 1.6 (inner edge) .. 6 (outer edge)
+        float t = clamp((r - 1.6) / 4.4, 0.0, 1.0);
+        float a = atan(vPos.y, vPos.x);
+        float swirl = 0.75 + 0.25 * sin(a * 3.0 - time * 2.5 / r + r * 2.0);
+        vec3 hot = vec3(0.85, 0.92, 1.0), warm = vec3(1.0, 0.62, 0.22), cool = vec3(0.6, 0.12, 0.05);
+        vec3 col = t < 0.35 ? mix(hot, warm, t / 0.35) : mix(warm, cool, (t - 0.35) / 0.65);
+        float alpha = smoothstep(0.0, 0.08, t) * (1.0 - smoothstep(0.75, 1.0, t)) * swirl;
+        gl_FragColor = vec4(col * 1.6, alpha);
+      }`,
+    transparent: true, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false,
+  });
+  const disk = new THREE.Mesh(new THREE.RingGeometry(1.6, 6, 128, 4), diskMat);
+  disk.rotation.x = -Math.PI / 2 + 0.35;
+  tiltGroup.add(disk);
+  const ring = new THREE.Mesh(new THREE.RingGeometry(1.0, 1.08, 128),
+    new THREE.MeshBasicMaterial({ color: 0xffe2b0, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
+  root.add(ring); // turned to face the camera every frame (app.js), like the light bent around the hole
+  root.userData.photonRing = ring;
+  const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: getGlowTexture(), color: 0xff9a50, transparent: true, opacity: 0.35,
+    blending: THREE.AdditiveBlending, depthWrite: false }));
+  glow.scale.setScalar(9);
+  tiltGroup.add(glow);
+  return { root, stretch, mesh, tiltGroup, update(dt) { diskMat.uniforms.time.value += dt; },
+    dispose() { root.traverse((o) => { if (o.geometry) o.geometry.dispose(); if (o.material) o.material.dispose(); }); } };
+}
+
 export const isBeltAsteroid = (body) => body.name.startsWith("Belt-");
 
 /**
@@ -134,11 +200,15 @@ export const isBeltAsteroid = (body) => body.name.startsWith("Belt-");
  */
 export function buildBodyModel(body) {
   if (body.type === "asteroid") return beltModel(body); // all asteroids are lumpy rocks
+  if (body.type === "fragment" || body.type === "debris") return pieceModel(body);
+  if (body.type === "blackhole") return blackHoleModel(body);
   const spec = CATALOG[body.name] || BY_TYPE[body.type] || BY_TYPE.planet;
   const root = new THREE.Group();
+  const stretch = new THREE.Group(); // stretched towards a nearby black hole (spaghettification)
   const tiltGroup = new THREE.Group();
   tiltGroup.rotation.z = THREE.MathUtils.degToRad(spec.tilt || 0);
-  root.add(tiltGroup);
+  stretch.add(tiltGroup);
+  root.add(stretch);
   const isStar = body.type === "star";
   const isHole = body.type === "blackhole";
 
@@ -204,7 +274,7 @@ export function buildBodyModel(body) {
   }
 
   return {
-    root, mesh, tiltGroup,
+    root, stretch, mesh, tiltGroup,
     update(dt) { for (const s of spinners) s.obj.rotation.y += s.rate * dt; },
     dispose() {
       root.traverse((o) => { if (o.geometry) o.geometry.dispose(); if (o.material && !o.material.map) o.material.dispose(); });

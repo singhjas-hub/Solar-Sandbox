@@ -29,6 +29,7 @@ function toast(text, ms = 4500) {
   const el = document.createElement("div");
   el.className = "toast"; el.textContent = text;
   $("toasts").appendChild(el);
+  while ($("toasts").children.length > 4) $("toasts").firstChild.remove(); // keep the newest 4
   setTimeout(() => el.remove(), ms);
 }
 
@@ -63,10 +64,20 @@ addEventListener("resize", () => {
 // physics uses z as "up" out of the orbital plane; three.js uses y as up
 const toScene = (b, v = new THREE.Vector3()) => v.set(b.x * AU, b.z * AU, -b.y * AU);
 
+const KM_PER_AU = 1.495978707e8;
 function visualRadius(b) {
+  if (b.type === "fragment") return 0.035 * Number($("size").value);
+  if (b.type === "debris") return 0.02 * Number($("size").value);
   const base = 0.08 + 0.12 * Math.log10(b.radius / 1000 + 1);
   const mult = b.type === "star" ? 2.5 : b.type === "blackhole" ? 1.6 : 1;
-  return Math.max(0.05, base * mult) * Number($("size").value);
+  const drawn = Math.max(0.05, base * mult) * Number($("size").value);
+  // a supermassive black hole's event horizon is huge: draw it at its true size
+  return b.type === "blackhole" ? Math.max(drawn, (b.radius / KM_PER_AU) * AU) : drawn;
+}
+// the collision size the server uses for "visible" collisions (planet size slider at 1x), in AU
+function visibleHitAU(b) {
+  const mult = b.type === "star" ? 2.5 : b.type === "blackhole" ? 1.6 : 1;
+  return Math.max(0.05, (0.08 + 0.12 * Math.log10(b.radius / 1000 + 1)) * mult) / 10;
 }
 
 // ------------------------------------------------------------------ bodies in the scene
@@ -94,8 +105,9 @@ function makeVisual(b) {
 }
 
 function resizeVisual(v) {
-  const r = visualRadius(v.body);
+  const r = visualRadius(v.body) * (v.disturbed ? 1.8 : 1);
   v.model.tiltGroup.scale.setScalar(r);
+  if (v.group.userData.photonRing) v.group.userData.photonRing.scale.setScalar(r * 1.5);
   v.label.position.set(0, r * 1.35 + 0.15, 0);
   if (v.group.userData.tail) v.group.userData.tail.scale.setScalar(r);
 }
@@ -123,7 +135,10 @@ function applyFrame(msg) {
   const now = performance.now();
   frameInterval = Math.min(200, Math.max(20, now - frameTime || 50));
   frameTime = now;
-  for (const ev of msg.events || []) if (ev.type === "collision") showImpact(ev);
+  for (const ev of msg.events || []) {
+    if (ev.type === "collision") showImpact(ev);
+    if (ev.type === "tidal-disruption") showDisruption(ev);
+  }
   const names = new Set(msg.bodies.map((b) => b.name));
   for (const name of [...visuals.keys()]) if (!names.has(name)) removeVisual(name);
   for (const b of msg.bodies) {
@@ -134,14 +149,42 @@ function applyFrame(msg) {
     toScene(b, v.curr);
     v.body = b;
     resizeVisual(v);
-    if (msg.running && $("trails").checked && !v.belt) pushTrail(v, v.curr);
+    if (msg.running && $("trails").checked && (!v.belt || v.disturbed)) pushTrail(v, v.curr);
   }
   lastBodies = msg.bodies;
   checkEscapes(msg);
+  markDisturbedAsteroids();
+  // a scenario can choose its own playback speed (e.g. slow motion for the supermassive black hole)
+  if (msg.daysPerSecond && Math.abs(msg.daysPerSecond - speedValue()) / msg.daysPerSecond > 0.08) {
+    $("speed").value = ((Math.log10(msg.daysPerSecond) + 1) / 4.56) * 100;
+    $("speed-label").textContent = `${speedValue()} days/s`;
+  }
   state.t = msg.t; state.running = msg.running;
   $("sim-time").textContent = formatTime(msg.t);
   $("btn-play").textContent = msg.running ? "Pause" : "Play";
   if (selected) updateInspector();
+}
+
+// Belt rocks knocked off their normal orbit (by a rogue planet, a black hole...) turn orange and
+// leave a trail, so you can see the asteroids being shoved out of the way
+const DISTURBED_COLOR = new THREE.Color(0xff8a3a);
+function markDisturbedAsteroids() {
+  const anchors = lastBodies.filter((b) => b.type === "star" || b.type === "blackhole");
+  if (!anchors.length) return;
+  for (const v of visuals.values()) {
+    if (!v.belt || v.disturbed) continue;
+    // measure the orbit around whatever pulls hardest on this rock (normally the Sun)
+    const b = v.body;
+    const star = anchors.reduce((best, a) => (a.mass / ((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2) >
+      best.mass / ((best.x - b.x) ** 2 + (best.y - b.y) ** 2 + (best.z - b.z) ** 2) ? a : best));
+    const o = orbitInfo(v.body, star);
+    if (!o.bound || o.e > 0.22 || o.a < 1.7 || o.a > 4) {
+      v.disturbed = true;
+      v.count = 0;
+      v.trail.material.color.copy(DISTURBED_COLOR);
+      v.trail.material.opacity = 0.7;
+    }
+  }
 }
 
 // Tell the user when something gets flung out of (or captured into) orbit
@@ -149,7 +192,7 @@ function checkEscapes(msg) {
   if (!msg.running) return;
   for (const v of visuals.values()) {
     const b = v.body;
-    if (b.type === "star") continue;
+    if (["star", "blackhole", "asteroid", "fragment", "debris"].includes(b.type)) continue; // too many to announce one by one
     const star = heaviestStar(b.name);
     if (!star) continue;
     const bound = orbitInfo(b, star).bound;
@@ -162,6 +205,15 @@ function checkEscapes(msg) {
 
 // Explosion where two bodies met (sized by what collided), the survivor flares or glows red-hot,
 // and a notification with the impact speed and energy
+// Spaghettification: the body is torn into a stream of fragments
+function showDisruption(ev) {
+  const v = visuals.get(ev.body), hole = visuals.get(ev.by);
+  fx.explode(toScene(ev), { size: v ? visualRadius(v.body) * 1.3 : 0.3, tier: "planetary",
+    color: 0xffb070, debrisColor: v ? v.body.color : "#ffaa66", follow: null });
+  if (hole) hole.flare = 1;
+  toast(`🌀 ${ev.body} was spaghettified by the ${ev.by}: its near side was pulled so much harder than its far side that it was torn into ${ev.fragments} fragments, now stretching into a stream.`, 9000);
+}
+
 function impactTier(ev) {
   const starInvolved = ev.survivor_type === "star" || ev.absorbed_type === "star";
   if (ev.absorbed_type === "star" || (starInvolved && ev.absorbed_type === "planet") || ev.mass_ratio > 0.05) return "cataclysm";
@@ -181,8 +233,21 @@ function describeEnergy(mt) {
   return `${bigNumber(mt)} megatons of energy`;
 }
 
+let lastAccretionFlash = 0;
 function showImpact(ev) {
   const absorbed = visuals.get(ev.absorbed), survivor = visuals.get(ev.survivor);
+  if (ev.horizon) { // fell into a black hole: no explosion, it simply crosses the event horizon
+    const pieces = ["fragment", "debris"].includes(ev.absorbed_type) || ev.absorbed.startsWith("Belt-");
+    const big = survivor && visualRadius(survivor.body) > 2;
+    if (pieces && !big && performance.now() - lastAccretionFlash > 120 && survivor) { // matter heating up as it falls in
+      lastAccretionFlash = performance.now();
+      fx.explode(survivor.group.position.clone(), { size: visualRadius(survivor.body) * 1.2, tier: "small", color: 0x9ec8ff, follow: survivor.group });
+    }
+    if (!pieces) toast(big
+      ? `🕳️ ${ev.absorbed} crossed the event horizon of the ${ev.survivor} in one piece. The hole is so big that its tides are gentle at the horizon: no spaghettification.`
+      : `🕳️ ${ev.absorbed} fell into the ${ev.survivor}`, 9000);
+    return;
+  }
   const tier = impactTier(ev);
   const sizes = [absorbed, survivor].filter(Boolean).map((v) => visualRadius(v.body));
   const size = Math.max(0.2, ...sizes) * (tier === "small" ? 0.8 : 1);
@@ -203,6 +268,38 @@ function showImpact(ev) {
 function formatTime(days) {
   const y = Math.floor(days / 365.25), d = Math.floor(days - y * 365.25);
   return y ? `Year ${y}, day ${d}` : `Day ${d}`;
+}
+
+// Near a black hole: bodies that will be torn apart stretch towards it (spaghettification);
+// bodies falling into a supermassive one instead dim and redden as they approach the horizon
+// (their light is stretched to longer wavelengths and they appear to slow down).
+const _toHole = new THREE.Vector3(), _yAxis = new THREE.Vector3(0, 1, 0), REDSHIFT = new THREE.Color(0.9, 0.18, 0.08);
+function tidalLook(v, holes) {
+  let stretch = 1, dim = 1, dir = null;
+  for (const h of holes) {
+    _toHole.subVectors(h.group.position, v.group.position);
+    const d = _toHole.length() / AU; // AU
+    const horizon = h.body.radius / KM_PER_AU, real = v.body.radius / KM_PER_AU;
+    const rt = real * Math.cbrt(h.body.mass / Math.max(v.body.mass, 1e-20));
+    if (rt > horizon && !v.belt && v.body.type !== "fragment" && v.body.type !== "debris") {
+      const rtVisible = rt * Math.sqrt(Math.max(1, visibleHitAU(v.body) / real)); // same rule as the physics service
+      const f = Math.min(1, rtVisible / d);
+      const s = 1 + 3 * f ** 3;
+      if (s > stretch) { stretch = s; dir = _toHole.clone().normalize(); }
+    } else if (rt <= horizon) {
+      dim = Math.min(dim, THREE.MathUtils.clamp((d - horizon) / (1.5 * horizon), 0, 1));
+    }
+  }
+  const st = v.model.stretch;
+  if (dir) { st.quaternion.setFromUnitVectors(_yAxis, dir); st.scale.set(1 / Math.sqrt(stretch), stretch, 1 / Math.sqrt(stretch)); }
+  else if (st.scale.y !== 1) st.scale.set(1, 1, 1);
+  const m = v.model.mesh.material;
+  if (!v.belt && m && m.color) {
+    if (dim < 1) {
+      if (!v.dimmed) { v.baseColor = m.color.clone(); v.dimmed = true; }
+      m.color.copy(v.baseColor).multiply(REDSHIFT.clone().lerp(new THREE.Color(1, 1, 1), dim)).multiplyScalar(0.25 + 0.75 * dim);
+    } else if (v.dimmed) { m.color.copy(v.baseColor); v.dimmed = false; }
+  }
 }
 
 // ------------------------------------------------------------------ keyboard flight (WASD + arrows)
@@ -274,11 +371,16 @@ function animate() {
   const showLabels = $("labels").checked, showTrails = $("trails").checked;
   let star = null;
   for (const v of visuals.values()) if (v.body.type === "star" && (!star || v.body.mass > star.body.mass)) star = v;
+  const holes = [];
+  for (const v of visuals.values()) if (v.body.type === "blackhole" && v.body.mass > 1e-3) holes.push(v);
   for (const v of visuals.values()) {
     v.group.position.lerpVectors(v.prev, v.curr, alpha);
+    if (holes.length && v.body.type !== "blackhole") tidalLook(v, holes);
+    const ring = v.group.userData.photonRing;
+    if (ring) ring.lookAt(camera.position);
     // asteroids only get a name tag when selected, so the belt doesn't bury the planets in labels
     v.label.visible = showLabels && (v.body.type !== "asteroid" || selected === v.body.name);
-    v.trail.visible = showTrails && !v.belt;
+    v.trail.visible = showTrails && (!v.belt || v.disturbed);
     v.model.update(dt);
     if (v.heat > 0) { // red-hot after an impact, cooling down over ~4 seconds
       v.heat = Math.max(0, v.heat - dt / 4);
@@ -441,7 +543,8 @@ $("btn-add").onclick = () => {
   if (!(massEarths > 0) || !(dist > 0)) return toast("Mass and distance must be positive numbers");
   const center = heaviestStar() || { x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, mass: 1 };
   const v = orbit * Math.sqrt((G * center.mass) / dist);
-  const radius = { planet: 6000 * Math.cbrt(massEarths), asteroid: 500, comet: 300, star: 500000, blackhole: 20000 }[type];
+  const radius = { planet: 6000 * Math.cbrt(massEarths), asteroid: 500, comet: 300, star: 500000,
+    blackhole: Math.max(1, 2.953 * massEarths * EARTH_MASS) /* event horizon = 2.95 km per solar mass */ }[type];
   const color = { planet: "#7fd3a8", asteroid: "#9b8f80", comet: "#bfe8ff", star: "#ffd27a", blackhole: "#000000" }[type];
   send({ type: "add", body: {
     name: $("add-name").value.trim() || "New body", type, mass: massEarths * EARTH_MASS, radius, color,
