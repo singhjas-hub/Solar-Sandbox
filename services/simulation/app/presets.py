@@ -59,12 +59,16 @@ def solar_system():
     return to_barycentric(_solar_system())
 
 
-def heavy_jupiter():
+def jupiter_star():
+    """Jupiter 80x heavier, about the mass of the smallest stars. The inner planets barely notice
+    (they are far away), but Saturn's orbit is pulled apart and the Sun visibly wobbles."""
     bodies = _solar_system()
     for b in bodies:
         if b["name"] == "Jupiter":
-            b["mass"] *= 10
-            b["radius"] *= 1.6
+            b["mass"] *= 80
+            b["radius"] *= 1.4
+            b["type"] = "star"
+            b["color"] = "#ff9d5c"
     return to_barycentric(bodies)
 
 
@@ -83,18 +87,29 @@ def binary_suns():
 
 
 def rogue_planet():
-    """A Jupiter-sized wanderer dives through the inner solar system."""
+    """A rogue planet 10x Jupiter's mass swings past Earth (closest approach after ~300 days).
+    Earth is knocked onto a stretched orbit and the outer planets are disturbed."""
     bodies = _solar_system()
-    bodies.append({"name": "Rogue", "type": "planet", "mass": 2e-3, "radius": 80000.0, "color": "#ff3df5",
-                   "x": -12.0, "y": 6.0, "z": 0.5, "vx": 0.0105, "vy": -0.0052, "vz": -0.0004})
+    bodies.append({"name": "Rogue", "type": "planet", "mass": 0.0095, "radius": 75000.0, "color": "#ff3df5",
+                   "x": 3.4582, "y": -7.1859, "z": 0.05, "vx": -0.011167, "vy": 0.02348, "vz": 0.0})
+    return to_barycentric(bodies)
+
+
+def rogue_star():
+    """A brown dwarf (about 50 Jupiter masses) tears through the inner solar system.
+    Several planets are thrown onto wild orbits or out of the solar system entirely."""
+    bodies = _solar_system()
+    bodies.append({"name": "Brown dwarf", "type": "star", "mass": 0.05, "radius": 70000.0, "color": "#d2552d",
+                   "x": -6.0, "y": 4.0, "z": 0.3, "vx": 0.012, "vy": -0.0075, "vz": -0.0005})
     return to_barycentric(bodies)
 
 
 PRESETS = {
     "solar-system": ("The real solar system: Sun and eight planets", solar_system),
-    "heavy-jupiter": ("What if Jupiter were 10x heavier?", heavy_jupiter),
+    "rogue-planet": ("A rogue planet 10x Jupiter's mass swings past Earth", rogue_planet),
+    "rogue-star": ("A brown dwarf star tears through the solar system", rogue_star),
+    "jupiter-star": ("What if Jupiter were 80x heavier (a tiny star)?", jupiter_star),
     "binary-suns": ("Two suns orbiting each other, Earth to Saturn around them", binary_suns),
-    "rogue-planet": ("A rogue gas giant passes through the solar system", rogue_planet),
 }
 
 
