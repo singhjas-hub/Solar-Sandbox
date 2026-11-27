@@ -6,5 +6,6 @@ COPY app ./app
 COPY tests ./tests
 ENV PORT=8000
 EXPOSE 8000
-# 2 worker processes per pod; Kubernetes adds more pods when CPU gets high
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT} --workers ${WORKERS:-2}"]
+# 1 worker process per container; scale by adding replicas (keeps the outage-demo state per replica)
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT} --workers ${WORKERS:-1}"]
+ENV SERVICE_NAME=simulation

@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-MAX_BODIES = 200
+MAX_BODIES = 500
 MAX_STEPS = 5000
 
 
@@ -20,6 +20,7 @@ class Body(BaseModel):
     vx: float = 0.0
     vy: float = 0.0
     vz: float = 0.0
+    hit_radius: float | None = Field(default=None, gt=0, le=10, description="collision radius in AU (default: real radius)")
 
 
 class StepRequest(BaseModel):
@@ -28,3 +29,12 @@ class StepRequest(BaseModel):
     steps: int = Field(default=1, ge=1, le=MAX_STEPS)
     collisions: bool = True
     include_energy: bool = False
+
+
+class AimRequest(BaseModel):
+    """Work out where to launch `impactor` so it hits `target` after `travel_days`."""
+    bodies: list[Body] = Field(max_length=MAX_BODIES)
+    target: str
+    impactor: Body
+    travel_days: float = Field(default=60, gt=1, le=2000)
+    speed: float = Field(default=0.012, gt=0, le=1, description="speed relative to the target at impact, AU/day")

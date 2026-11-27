@@ -16,10 +16,11 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Route
 
+from .chaos import apply_chaos, chaos_endpoint
 from .metrics import Metrics
-from .models import StepRequest
+from .models import AimRequest, StepRequest
 from .physics import NBodySystem
-from .presets import get_preset, list_presets
+from .presets import aim_impactor, get_preset, list_presets
 
 INTERNAL_TOKEN = os.getenv("INTERNAL_TOKEN", "")
 metrics = Metrics("simulation")
@@ -33,7 +34,8 @@ class InternalAuth(BaseHTTPMiddleware):
         if request.url.path not in ("/health", "/metrics") and INTERNAL_TOKEN:
             if request.headers.get("x-internal-token") != INTERNAL_TOKEN:
                 return JSONResponse({"error": "forbidden: internal token required"}, status_code=403)
-        response = await call_next(request)
+        outage = await apply_chaos(request.url.path)
+        response = outage or await call_next(request)
         route = request.scope.get("route")
         metrics.observe(request.method, getattr(route, "path", request.url.path),
                         response.status_code, time.perf_counter() - start)
@@ -78,6 +80,22 @@ async def step(request: Request):
     return JSONResponse(out)
 
 
+async def aim(request: Request):
+    """Where must an impactor start so it hits `target` after `travel_days`? (used by "launch asteroid")"""
+    try:
+        req = AimRequest.model_validate(await request.json())
+    except ValidationError as e:
+        return JSONResponse({"error": "invalid request", "details": e.errors(include_url=False)}, status_code=422)
+    except ValueError:
+        return JSONResponse({"error": "body must be JSON"}, status_code=400)
+    try:
+        body = aim_impactor([b.model_dump(exclude_none=True) for b in req.bodies], req.target,
+                            req.impactor.model_dump(exclude_none=True), req.travel_days, req.speed)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=404)
+    return JSONResponse({"body": body, "impact_in_days": req.travel_days})
+
+
 async def prom(_: Request):
     return PlainTextResponse(metrics.render())
 
@@ -86,9 +104,11 @@ app = Starlette(
     routes=[
         Route("/health", health),
         Route("/metrics", prom),
+        Route("/chaos", chaos_endpoint, methods=["GET", "POST"]),
         Route("/presets", presets),
         Route("/presets/{name}", preset),
         Route("/step", step, methods=["POST"]),
+        Route("/aim", aim, methods=["POST"]),
     ],
     middleware=[Middleware(InternalAuth)],
 )

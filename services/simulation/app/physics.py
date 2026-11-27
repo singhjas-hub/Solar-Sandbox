@@ -18,18 +18,24 @@ G = 2.959122082855911e-4
 KM_PER_AU = 1.495978707e8
 # Small softening length (AU) so close encounters don't blow up to infinity.
 SOFTENING = 1e-7
+# Bodies lighter than this (e.g. belt asteroids) are "test particles": they feel gravity but their own
+# pull is ignored. That keeps hundreds of asteroids cheap: O(n * massive) instead of O(n^2).
+MASSLESS = 1e-11
 
 
 def accelerations(pos: np.ndarray, mass: np.ndarray) -> np.ndarray:
-    """Return the acceleration of every body caused by every other body.
+    """Return the acceleration of every body caused by every massive body.
 
-    pos: (n, 3) positions, mass: (n,) masses. Fully vectorised: O(n^2) but in NumPy.
+    pos: (n, 3) positions, mass: (n,) masses. Fully vectorised in NumPy.
     """
-    diff = pos[np.newaxis, :, :] - pos[:, np.newaxis, :]          # r_j - r_i, shape (n, n, 3)
-    dist2 = np.sum(diff * diff, axis=-1) + SOFTENING ** 2          # (n, n)
-    np.fill_diagonal(dist2, np.inf)                                # no self-force
+    src = np.nonzero(mass > MASSLESS)[0]                           # bodies whose gravity counts
+    if len(src) == 0:
+        return np.zeros_like(pos)
+    diff = pos[src][np.newaxis, :, :] - pos[:, np.newaxis, :]      # r_j - r_i, shape (n, m, 3)
+    dist2 = np.sum(diff * diff, axis=-1) + SOFTENING ** 2          # (n, m)
+    dist2[src, np.arange(len(src))] = np.inf                       # no self-force
     inv_d3 = dist2 ** -1.5
-    return G * np.einsum("ij,ijk->ik", mass[np.newaxis, :] * inv_d3, diff)
+    return G * np.einsum("ij,ijk->ik", mass[src][np.newaxis, :] * inv_d3, diff)
 
 
 def total_energy(pos: np.ndarray, vel: np.ndarray, mass: np.ndarray) -> float:
@@ -55,6 +61,10 @@ class NBodySystem:
              "color": b.get("color", "#cccccc"), "type": b.get("type", "planet")}
             for b in bodies
         ]
+        # collision size in AU: the real radius, unless the caller asks for a bigger "hit radius"
+        # (the app uses the size bodies are drawn at, so what you see touching really collides)
+        self.hit = np.array([float(b["hit_radius"]) if b.get("hit_radius") else float(b.get("radius", 1000.0)) / KM_PER_AU
+                             for b in bodies], dtype=float)
         self.mass = np.array([float(b["mass"]) for b in bodies], dtype=float)
         self.pos = np.array([[b["x"], b["y"], b["z"]] for b in bodies], dtype=float).reshape(-1, 3)
         self.vel = np.array([[b["vx"], b["vy"], b["vz"]] for b in bodies], dtype=float).reshape(-1, 3)
@@ -68,45 +78,71 @@ class NBodySystem:
         acc = accelerations(self.pos, self.mass)
         for _ in range(steps):
             self.vel += 0.5 * dt * acc
+            prev = self.pos.copy()
             self.pos += dt * self.vel
+            # check for contact BEFORE the next gravity kick: overlapping bodies would otherwise
+            # get a huge, unphysical kick from being almost on top of each other
+            if collisions and len(self.mass) > 1:
+                events.extend(self._merge_collisions(prev))
             acc = accelerations(self.pos, self.mass)
             self.vel += 0.5 * dt * acc
-            if collisions and len(self.mass) > 1:
-                merged = self._merge_collisions()
-                if merged:
-                    events.extend(merged)
-                    acc = accelerations(self.pos, self.mass)
         return events
 
-    def _merge_collisions(self) -> list[dict]:
-        """Merge any two bodies whose surfaces touch (perfectly inelastic collision)."""
-        radii_au = np.array([m["radius"] for m in self.meta]) / KM_PER_AU
-        diff = self.pos[np.newaxis, :, :] - self.pos[:, np.newaxis, :]
-        dist = np.sqrt(np.sum(diff * diff, axis=-1))
-        touch = dist < (radii_au[:, None] + radii_au[None, :])
-        np.fill_diagonal(touch, False)
-        pairs = np.argwhere(np.triu(touch))
-        if len(pairs) == 0:
+    def _merge_collisions(self, prev: np.ndarray | None = None) -> list[dict]:
+        """Merge bodies whose surfaces touch (perfectly inelastic collision).
+
+        Swept test: uses the closest approach during the last step (bodies move in straight lines
+        within one step), so fast objects can't skip through each other between two steps.
+        Only pairs involving at least one massive body are checked (asteroids don't hit each other).
+        """
+        src = np.nonzero(self.mass > MASSLESS)[0]
+        if len(src) == 0:
             return []
+        end = self.pos[src][np.newaxis, :, :] - self.pos[:, np.newaxis, :]   # separation now, (n, m, 3)
+        if prev is None:
+            dist = np.sqrt(np.sum(end * end, axis=-1))
+        else:
+            start = prev[src][np.newaxis, :, :] - prev[:, np.newaxis, :]     # separation at step start
+            move = end - start
+            mm = np.sum(move * move, axis=-1)
+            t = np.clip(-np.sum(start * move, axis=-1) / np.where(mm > 0, mm, 1), 0.0, 1.0)
+            closest = start + t[..., None] * move
+            dist = np.sqrt(np.sum(closest * closest, axis=-1))           # (n, m)
+        touch = dist < (self.hit[:, None] + self.hit[src][None, :])
+        touch[src, np.arange(len(src))] = False
+        rows, cols = np.nonzero(touch)
+        if len(rows) == 0:
+            return []
+        pairs = sorted({tuple(sorted((int(i), int(src[j])))) for i, j in zip(rows, cols)},
+                       key=lambda p: -(self.mass[p[0]] + self.mass[p[1]]))
         events, removed = [], set()
         for i, j in pairs:
             if i in removed or j in removed:
                 continue
             big, small = (i, j) if self.mass[i] >= self.mass[j] else (j, i)
             m_total = self.mass[big] + self.mass[small]
+            rel_speed = float(np.linalg.norm(self.vel[big] - self.vel[small]))
+            impact = self.pos[small].copy()
             # conserve momentum and centre of mass
             self.vel[big] = (self.mass[big] * self.vel[big] + self.mass[small] * self.vel[small]) / m_total
             self.pos[big] = (self.mass[big] * self.pos[big] + self.mass[small] * self.pos[small]) / m_total
             # combine volumes so the merged body grows a little
             r_new = (self.meta[big]["radius"] ** 3 + self.meta[small]["radius"] ** 3) ** (1 / 3)
-            events.append({"type": "collision", "survivor": self.names[big],
-                           "absorbed": self.names[small],
-                           "new_mass": float(m_total)})
+            # energy released (J): 1/2 * reduced mass * v^2, with solar masses and AU/day converted to SI
+            mu_kg = self.mass[big] * self.mass[small] / m_total * 1.989e30
+            energy_j = 0.5 * mu_kg * (rel_speed * KM_PER_AU * 1000 / 86400) ** 2
+            events.append({"type": "collision", "survivor": self.names[big], "absorbed": self.names[small],
+                           "survivor_type": self.meta[big]["type"], "absorbed_type": self.meta[small]["type"],
+                           "new_mass": float(m_total), "impact_speed_kms": round(rel_speed * KM_PER_AU / 86400, 2),
+                           "energy_megatons": float(f"{energy_j / 4.184e15:.3g}"),
+                           "mass_ratio": float(self.mass[small] / self.mass[big]),
+                           "x": float(impact[0]), "y": float(impact[1]), "z": float(impact[2])})
             self.mass[big] = m_total
             self.meta[big]["radius"] = float(r_new)
+            self.hit[big] = max(self.hit[big], (self.hit[big] ** 3 + self.hit[small] ** 3) ** (1 / 3))
             removed.add(small)
         keep = [k for k in range(len(self.mass)) if k not in removed]
-        self.mass, self.pos, self.vel = self.mass[keep], self.pos[keep], self.vel[keep]
+        self.mass, self.pos, self.vel, self.hit = self.mass[keep], self.pos[keep], self.vel[keep], self.hit[keep]
         self.names = [self.names[k] for k in keep]
         self.meta = [self.meta[k] for k in keep]
         return events

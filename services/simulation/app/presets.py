@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import copy
 import math
+import random
 
-from .physics import G
+from .physics import G, NBodySystem
 
 SUN = {"name": "Sun", "type": "star", "mass": 1.0, "radius": 696340.0, "color": "#ffcc33"}
 
@@ -49,10 +50,37 @@ def to_barycentric(bodies):
     return bodies
 
 
-def _solar_system(sun_mass=1.0):
+def _solar_system(sun_mass=1.0, belt=True):
     sun = {**SUN, "mass": sun_mass, "x": 0.0, "y": 0.0, "z": 0.0, "vx": 0.0, "vy": 0.0, "vz": 0.0}
     planets = [circular_orbit(*p, central_mass=sun_mass) for p in PLANETS]
-    return [sun] + planets
+    return [sun] + planets + (asteroid_belt() if belt else [])
+
+
+# The three biggest asteroids (real distance, mass and size) plus a field of smaller rocks.
+BIG_ASTEROIDS = [
+    ("Ceres", 2.77, 4.7e-10, 473.0, 10.6, 30, "#a39e97"),
+    ("Vesta", 2.36, 1.3e-10, 263.0, 7.1, 190, "#b8ad9c"),
+    ("Pallas", 2.77, 1.0e-10, 256.0, 34.8, 280, "#9d968e"),
+]
+
+
+def asteroid_belt(count=150, seed=7):
+    """Asteroids between Mars and Jupiter (2.1-3.3 AU) on slightly tilted, slightly oval orbits.
+
+    The small ones are given tiny masses, so the physics treats them as test particles: they are
+    pulled by the Sun and planets (and get scattered by rogue visitors) but don't pull on anything.
+    """
+    rng = random.Random(seed)
+    rocks = [circular_orbit(*a, kind="asteroid") for a in BIG_ASTEROIDS]
+    for i in range(count):
+        a = rng.uniform(2.1, 3.3)
+        body = circular_orbit(f"Belt-{i + 1}", a, 1e-14, rng.uniform(5, 40), rng.uniform(0, 14),
+                              rng.uniform(0, 360), rng.choice(["#8a8177", "#9b9184", "#7a736b", "#a89f92"]), kind="asteroid")
+        kick = rng.uniform(0.94, 1.06)  # +-6% speed gives eccentricities up to ~0.12
+        for v in ("vx", "vy", "vz"):
+            body[v] *= kick
+        rocks.append(body)
+    return rocks
 
 
 def solar_system():
@@ -72,6 +100,47 @@ def jupiter_star():
     return to_barycentric(bodies)
 
 
+def aim_impactor(bodies, target, impactor, travel_days=60.0, speed=0.012, dt=0.25):
+    """Return `impactor` with a start position/velocity that makes it hit `target` after `travel_days`.
+
+    1. run the system forward to see where the target will be at impact time
+    2. put the impactor right there, arriving at `speed` relative to the target from outside its orbit
+    3. run time BACKWARDS (the integrator is time-reversible) to find where the impactor must start
+    """
+    names = [b["name"] for b in bodies]
+    if target not in names:
+        raise ValueError(f"no body named {target}")
+    steps = max(1, int(round(travel_days / dt)))
+    dt = travel_days / steps
+    forward = NBodySystem(copy.deepcopy(bodies))
+    forward.step(dt, steps, collisions=False)
+    t = names.index(target) if forward.names == names else forward.names.index(target)
+    star = int(forward.mass.argmax()) if forward.mass.argmax() != t else int(sorted(range(len(forward.mass)), key=lambda k: -forward.mass[k])[1])
+    r = forward.pos[t] - forward.pos[star]
+    v = forward.vel[t] - forward.vel[star]
+    r_hat = r / math.sqrt((r * r).sum())
+    v_hat = v / max(1e-12, math.sqrt((v * v).sum()))
+    direction = -(r_hat + 0.5 * v_hat)              # coming in from outside, partly head-on
+    direction /= math.sqrt((direction * direction).sum())
+    imp = {**impactor, "x": 0.0, "y": 0.0, "z": 0.0, "vx": 0.0, "vy": 0.0, "vz": 0.0}
+    state = forward.to_bodies() + [imp]
+    sp = forward.pos[t]
+    sv = forward.vel[t] + speed * direction
+    imp.update({"x": sp[0], "y": sp[1], "z": sp[2], "vx": sv[0], "vy": sv[1], "vz": sv[2]})
+    back = NBodySystem(state)
+    back.step(-dt, steps, collisions=False)
+    start = back.to_bodies()[-1]
+    return {**impactor, **{k: start[k] for k in ("x", "y", "z", "vx", "vy", "vz")}}
+
+
+def asteroid_impact():
+    """A 100 km asteroid on a collision course with Earth (impact after about 120 days)."""
+    bodies = to_barycentric(_solar_system())
+    impactor = {"name": "Impactor", "type": "asteroid", "mass": 3e-13, "radius": 100.0, "color": "#c9b8a0"}
+    bodies.append(aim_impactor(bodies, "Earth", impactor, travel_days=120, speed=0.012))
+    return bodies
+
+
 def binary_suns():
     """Two suns orbiting each other with the inner planets trying to survive around them."""
     m = 0.5
@@ -83,7 +152,7 @@ def binary_suns():
          "x": d / 2, "y": 0.0, "z": 0.0, "vx": 0.0, "vy": v, "vz": 0.0},
     ]
     planets = [circular_orbit(*p, central_mass=2 * m) for p in PLANETS[2:6]]
-    return to_barycentric(suns + planets)
+    return to_barycentric(suns + planets)  # no asteroid belt: it wouldn't survive two suns
 
 
 def rogue_planet():
@@ -91,7 +160,7 @@ def rogue_planet():
     Earth is knocked onto a stretched orbit and the outer planets are disturbed."""
     bodies = _solar_system()
     bodies.append({"name": "Rogue", "type": "planet", "mass": 0.0095, "radius": 75000.0, "color": "#ff3df5",
-                   "x": 3.4582, "y": -7.1859, "z": 0.05, "vx": -0.011167, "vy": 0.02348, "vz": 0.0})
+                   "x": 7.9628, "y": -0.2977, "z": 0.05, "vx": -0.025799, "vy": 0.003226, "vz": 0.0})
     return to_barycentric(bodies)
 
 
@@ -105,7 +174,8 @@ def rogue_star():
 
 
 PRESETS = {
-    "solar-system": ("The real solar system: Sun and eight planets", solar_system),
+    "solar-system": ("The real solar system: Sun, eight planets and the asteroid belt", solar_system),
+    "asteroid-impact": ("An asteroid is on a collision course with Earth", asteroid_impact),
     "rogue-planet": ("A rogue planet 10x Jupiter's mass swings past Earth", rogue_planet),
     "rogue-star": ("A brown dwarf star tears through the solar system", rogue_star),
     "jupiter-star": ("What if Jupiter were 80x heavier (a tiny star)?", jupiter_star),

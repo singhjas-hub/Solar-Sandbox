@@ -73,7 +73,7 @@ def run_preset(name, days, dt=0.5):
 def test_rogue_planet_disturbs_earth():
     bodies, _ = run_preset("rogue-planet", 2 * 365)
     a, e = orbit_elements(bodies["Earth"], bodies["Sun"])
-    assert e > 0.2, f"Earth's orbit should be visibly stretched by the flyby (e={e:.2f})"
+    assert e > 0.2, f"Earth orbit should be visibly stretched by the flyby (e={e:.2f})"
 
 
 def test_rogue_star_scatters_planets():
@@ -126,3 +126,65 @@ def test_momentum_is_conserved_in_chaos():
     sim.step(0.5, 2000)
     p1 = (sim.mass[:, None] * sim.vel).sum(axis=0)
     assert abs(p1 - p0).max() < 1e-9
+
+
+# ---------------------------------------------------------------- collisions, impacts and the asteroid belt
+def test_asteroid_impact_preset_hits_earth():
+    sim = NBodySystem(get_preset("asteroid-impact"))
+    for day in range(1, 200):
+        events = [e for e in sim.step(0.5, 2) if e["absorbed"] == "Impactor"]
+        if events:
+            hit = events[0]
+            assert hit["survivor"] == "Earth" and 115 <= day <= 125
+            assert 15 < hit["impact_speed_kms"] < 30          # realistic asteroid impact speed
+            assert hit["energy_megatons"] > 1e6
+            return
+    raise AssertionError("the impactor never hit Earth")
+
+
+def test_fast_objects_cannot_tunnel_through_planets():
+    # 0.05 AU per step is ~1,000x Earth's radius, yet the swept test still catches the hit
+    earth = {"name": "Earth", "mass": 3e-6, "radius": 6371, "x": 0, "y": 0, "z": 0, "vx": 0, "vy": 0, "vz": 0}
+    rock = {"name": "Rock", "type": "asteroid", "mass": 1e-14, "radius": 10, "x": -0.5, "y": 0, "z": 0, "vx": 0.05, "vy": 0, "vz": 0}
+    sim = NBodySystem([earth, rock])
+    events = sim.step(1.0, 20)
+    assert len(events) == 1 and events[0]["absorbed"] == "Rock"
+
+
+def test_hit_radius_makes_visible_size_collide():
+    a = {"name": "A", "mass": 1e-6, "radius": 1000, "x": 0, "y": 0, "z": 0, "vx": 0, "vy": 0, "vz": 0, "hit_radius": 0.05}
+    b = {"name": "B", "mass": 1e-6, "radius": 1000, "x": 0.08, "y": 0, "z": 0, "vx": 0, "vy": 0, "vz": 0, "hit_radius": 0.05}
+    assert len(NBodySystem([a, b]).step(0.01, 1)) == 1                       # 0.08 < 0.05 + 0.05
+    a.pop("hit_radius"), b.pop("hit_radius")
+    assert len(NBodySystem([a, b]).step(0.01, 1)) == 0                       # real sizes don't touch
+
+
+def test_belt_asteroids_dont_disturb_planets():
+    with_belt = NBodySystem(get_preset("solar-system"))
+    without = NBodySystem([b for b in get_preset("solar-system") if not b["name"].startswith("Belt-")])
+    with_belt.step(1.0, 365)
+    without.step(1.0, 365)
+    e1 = next(b for b in with_belt.to_bodies() if b["name"] == "Earth")
+    e2 = next(b for b in without.to_bodies() if b["name"] == "Earth")
+    assert abs(e1["x"] - e2["x"]) < 1e-6 and abs(e1["y"] - e2["y"]) < 1e-6
+
+
+def test_belt_stays_between_mars_and_jupiter():
+    sim = NBodySystem(get_preset("solar-system"))
+    sim.step(1.0, 3 * 365)
+    sun = next(b for b in sim.to_bodies() if b["name"] == "Sun")
+    belt = [b for b in sim.to_bodies() if b["name"].startswith("Belt-")]
+    dists = [math.hypot(b["x"] - sun["x"], b["y"] - sun["y"]) for b in belt]
+    assert len(belt) == 150 and 1.6 < min(dists) and max(dists) < 4.2
+
+
+def test_aim_hits_any_planet():
+    from app.presets import aim_impactor
+    bodies = get_preset("solar-system")
+    rock = {"name": "Rock", "type": "asteroid", "mass": 1e-14, "radius": 20, "color": "#999"}
+    start = aim_impactor(bodies, "Mars", rock, travel_days=40, speed=0.01)
+    sim = NBodySystem(bodies + [start])
+    events = []
+    for _ in range(100):
+        events += sim.step(0.5, 1)
+    assert any(e["absorbed"] == "Rock" and e["survivor"] == "Mars" for e in events)
