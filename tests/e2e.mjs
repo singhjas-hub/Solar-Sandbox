@@ -161,12 +161,28 @@ check("supermassive black hole swallows planets whole", swallowed.has("Earth") &
 frames = await liveRun((send) => { send({ type: "load", preset: "supermassive-black-hole" }); }, 800);
 check("scenario sets its own slow-motion speed", frames.length && frames[frames.length - 1].daysPerSecond === 0.25);
 
+console.log("-- AI agent");
+const agentState = { day: 10, days_per_second: 30, bodies: [{ name: "Sun", type: "star", mass_earths: 333000, distance_au: 0 },
+  { name: "Mars", type: "planet", mass_earths: 0.107, distance_au: 1.52, orbit: "round" }] };
+let chat = await api("POST", "/api/agent/chat", { token, body: { message: "make the Sun twice as heavy", state: agentState } });
+check("agent turns English into a simulation action", chat.status === 200 && chat.data.actions.some((a) => a.action === "change_mass" && a.name === "Sun" && a.factor === 2),
+  JSON.stringify(chat.data));
+chat = await api("POST", "/api/agent/chat", { token, body: { message: "throw a 300 km asteroid at Mars", state: agentState } });
+check("agent can launch asteroids", chat.data.actions.some((a) => a.action === "launch_asteroid" && a.target === "Mars" && a.radius_km === 300));
+chat = await api("POST", "/api/agent/chat", { token, body: { message: "which planet is closest to the sun?", state: agentState } });
+check("agent answers questions about the simulation", chat.data.actions.length === 0 && chat.data.reply.includes("Mars"));
+check("agent requires login", (await api("POST", "/api/agent/chat", { body: { message: "hi" } })).status === 401);
+const sunRogue = await api("GET", "/api/presets/rogue-planet?variant=sun", { token });
+frames = await liveRun((send) => { send({ type: "load", bodies: sunRogue.data.bodies }); send({ type: "speed", daysPerSecond: 150 }); send({ type: "play" }); }, 3500);
+const rogueHit = frames.flatMap((f) => f.events).find((e) => e.absorbed === "Rogue");
+check("rogue planet's 'into the Sun' variant hits the Sun", rogueHit && rogueHit.survivor === "Sun", JSON.stringify(rogueHit || null));
+
 console.log("-- outage demo: services going down and coming back");
 const adminTok = (await api("POST", "/api/auth/login", { body: ADMIN })).data?.token;
 const chaos = (service, mode, scope = "all") => api("POST", "/api/admin/chaos", { token: adminTok, body: { service, mode, scope } });
 check("normal user can't break services", (await api("POST", "/api/admin/chaos", { token, body: { service: "simulation", mode: "down" } })).status === 403);
 const st = await api("GET", "/api/admin/chaos", { token: adminTok });
-check("chaos status lists every service", st.status === 200 && ["simulation", "scenarios", "realtime", "stats"].every((s) => st.data[s] && st.data[s].length >= 1));
+check("chaos status lists every service", st.status === 200 && ["simulation", "scenarios", "realtime", "stats", "agent"].every((s) => st.data[s] && st.data[s].length >= 1));
 
 await chaos("scenarios", "down");
 check("scenarios down -> saving fails with 503", (await api("GET", "/api/scenarios", { token })).status === 503);
@@ -192,6 +208,11 @@ await chaos("stats", "down");
 check("stats down -> admin stats unavailable", (await api("GET", "/api/admin/stats", { token: adminTok })).status === 503);
 check("...but users can still use the app", (await api("GET", "/api/presets", { token })).status === 200);
 await chaos("stats", "normal");
+
+await chaos("agent", "down");
+check("agent down -> chat fails with 503", (await api("POST", "/api/agent/chat", { token, body: { message: "pause", state: agentState } })).status === 503);
+check("...but the simulation keeps working", (await api("GET", "/api/presets", { token })).status === 200);
+await chaos("agent", "normal");
 
 await chaos("realtime", "down");
 const wsRefused = await new Promise((resolve) => { const ws = new WebSocket(`${wsUrl}?token=${token}`); ws.onopen = () => { ws.close(); resolve(false); }; ws.onerror = () => resolve(true); });

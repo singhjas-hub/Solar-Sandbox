@@ -36,17 +36,19 @@ Prometheus/Grafana monitoring and a load-testing tool to demonstrate scaling.
 | **Real physics** | N-body gravity (velocity Verlet integrator), real planet masses, distances and orbital tilts; Earth takes 365 days to orbit |
 | **Experiments** | Add planets, asteroids, comets, stars or black holes on circular, falling, escaping or backwards orbits; change mass or speed mid-run |
 | **Collisions & impacts** | Bodies that touch merge, conserving momentum. Collision checks are swept, so fast objects can't skip through each other between steps. Bodies can collide at the size you see them, at their real size, or not at all. Impacts show explosions in three sizes (flash, shockwaves, debris, a glowing cloud, camera shake), stars flare up when they swallow something, and planets glow red-hot. The notification gives impact speed and energy |
-| **Asteroid belt** | 150 asteroids plus Ceres, Vesta and Pallas between Mars and Jupiter. Small rocks are "test particles" (they feel gravity but don't pull), which keeps hundreds of bodies cheap to simulate. Rocks knocked off their orbits (by a rogue planet, a black hole...) turn orange and leave trails |
+| **Asteroid belt** | 150 asteroids plus Ceres, Vesta and Pallas between Mars and Jupiter. Small rocks are "test particles" (they feel gravity but don't pull), which keeps hundreds of bodies cheap to simulate. Rocks knocked off their orbits (by a rogue planet, a black hole...) grow brighter and leave red trails |
 | **Impact debris** | An asteroid hitting a planet throws real debris particles off the surface: slow pieces fall back, fast ones escape into their own orbits |
-| **Black holes** | A *small* black hole tears anything that comes too close into a stream of fragments (spaghettification): you see the body stretch, break up, and the stream wrap around the hole while some of it falls in. A *supermassive* one has an event horizon so large that its tides are gentle there, so planets and even the Sun cross it whole, dimming and reddening as they fall in. Adaptive time steps keep the fast orbits near a black hole accurate |
+| **Realistic black holes** | Gravitational lensing bends the stars and the far side of the glowing accretion disk around a black shadow with a bright photon ring. The disk is turbulent, brighter on the side spinning towards you (relativistic beaming), and the hole has jets. A *small* black hole tears anything that comes too close into a stream of fragments (spaghettification): you see the body stretch, break up, and the stream wrap around the hole while some of it falls in. A *supermassive* one has an event horizon so large that its tides are gentle there, so planets and even the Sun cross it whole, dimming and reddening as they fall in. Adaptive time steps keep the fast orbits near a black hole accurate |
 | **Launch asteroids** | Click any body and press **Launch asteroid**: the physics service works out the launch point by running time backwards, so the rock really hits after the number of days you pick |
-| **Presets** | Real solar system with asteroid belt, asteroid on a collision course with Earth, rogue planet fly-by (10x Jupiter), rogue brown dwarf, Jupiter turned into a star (80x), binary suns, a small black hole that spaghettifies Earth, a supermassive black hole that swallows the solar system (plays in slow motion) |
+| **Presets** | Real solar system with asteroid belt, asteroid on a collision course with Earth, rogue planet (10x Jupiter) that either swings past Earth or, about 40% of the time, plunges into the Sun, rogue brown dwarf, Jupiter turned into a star (80x), binary suns, a small black hole that spaghettifies Earth, a supermassive black hole that swallows the solar system (plays in slow motion) |
 | **Outage demo** | Admins can break any service (or one copy of it) and watch the app degrade gracefully and recover; see [Resilience demo](#resilience-demo-what-happens-when-a-service-goes-down) |
 | **Orbit read-outs** | The inspector shows each body's orbit size, eccentricity, year length and whether it's escaping; you get a notification when something is flung out or captured |
 | **Saved scenarios** | Save, share publicly, load and delete your own setups (PostgreSQL) |
 | **Accounts and access control** | Register/login with JWT; user and admin roles; per-user rate limiting; internal services reject anything that doesn't come through the gateway |
 | **Usage statistics** | Every endpoint call is recorded (latency, status, user) through Kafka; admins see count, errors and avg/p50/p95/p99 latency per endpoint |
 | **Scalable** | Physics service is stateless, with a Kubernetes HorizontalPodAutoscaler from 2 to 10 pods |
+| **AI agent** | Click **🤖 Ask AI** and type experiments in plain English ("make the Sun twice as heavy", "throw a 300 km asteroid at Mars", "show me a black hole") or ask questions ("which planet is closest to the Sun?"). Runs on Amazon Bedrock (Claude, with tool use) when AWS credentials are configured, otherwise on a built-in offline parser |
+| **Disturbed-orbit trails** | Every planet, star and asteroid remembers its normal orbit. When something knocks it off, its trail turns red from that moment, and once it settles back the trail returns to its normal colour. You can see at a glance which bodies were affected |
 | **Monitoring** | `/metrics` on every service, Prometheus scraping and a Grafana dashboard |
 
 ## Architecture
@@ -79,6 +81,7 @@ Prometheus/Grafana monitoring and a load-testing tool to demonstrate scaling.
 | **simulation** | Python (Starlette + NumPy) | **Stateless** N-body physics: advances any set of bodies by N steps. Presets. Any replica can answer any request, so it scales horizontally | `/presets`, `/presets/{name}`, `/step` |
 | **realtime** | Node.js (ws) | One live session per WebSocket. Holds bodies/time/speed, asks *simulation* to advance about 20x per second, streams frames, applies commands (add/update/remove) between frames, publishes simulation events | `/stream` (WS), `/sessions` |
 | **scenarios** | Python (Starlette) + PostgreSQL | Save/list/load/update/delete scenarios with owner and public/private checks | `/scenarios`, `/scenarios/{id}` |
+| **agent** | Python (Starlette) + Amazon Bedrock | Turns plain English into simulation actions using Claude with tool use (load scenario, change mass or velocity, add or remove bodies, launch asteroids, set speed). Validates every action. Falls back to a rule-based parser without Bedrock | `/chat`, `/capabilities` |
 | **stats** | Node.js | Consumes `usage-events` and `sim-events` from Kafka, aggregates per-endpoint statistics (count, errors, avg/p50/p95/p99/max latency, status codes, requests per minute, top users) | `/stats`, `/usage/recent`, `/events` |
 | **postgres** | – | Users (gateway) and scenarios | |
 | **kafka** | – | Topics `usage-events`, `sim-events` | |
@@ -208,6 +211,8 @@ The server also pushes `{"type":"event","event":{...}}` for collisions and chang
 ### Admin (role `admin`)
 | Method | Path | Description |
 |---|---|---|
+| POST | `/api/agent/chat` | `{"message":"...","state":{...},"history":[...]}` → `{"reply","actions":[...],"mode":"bedrock"\|"offline"}` (user) |
+| GET | `/api/agent/capabilities` | The actions and scenarios the agent knows (user) |
 | GET | `/api/admin/stats` | **Usage statistics per endpoint**: count, errors, error rate, avg/min/p50/p95/p99/max latency (ms), status codes, last call; plus total requests, requests per minute and top users |
 | GET | `/api/admin/usage?limit=50` | Most recent individual requests |
 | GET | `/api/admin/events?limit=50` | Recent simulation events (collisions, bodies added/changed) |
@@ -253,8 +258,9 @@ per-endpoint statistics, the same data as the **Admin stats** window in the UI.
 
 | What | Command |
 |---|---|
-| Physics unit tests (22): orbit period, energy, momentum and mass conservation, Kepler's third law, that each "what if" preset really disturbs the planets, aimed impacts, swept collisions (no tunnelling), the asteroid belt, impact debris, spaghettification, swallowing whole, adaptive time steps | `cd services/simulation && pytest -q` |
-| End-to-end test of the running system (52 checks): auth, access control, physics, scenarios, the WebSocket, live edits changing the physics, asteroid launches, debris, both black holes, every outage scenario, admin stats | `node tests/e2e.mjs http://localhost:8080` |
+| Physics unit tests (23): orbit period, energy, momentum and mass conservation, Kepler's third law, that each "what if" preset really disturbs the planets, aimed impacts, swept collisions (no tunnelling), the asteroid belt, impact debris, spaghettification, swallowing whole, adaptive time steps | `cd services/simulation && pytest -q` |
+| AI agent tests (6): English → actions, questions answered from the state, the model's tool calls are validated | `cd services/agent && pytest -q` |
+| End-to-end test of the running system (59 checks): auth, access control, physics, scenarios, the WebSocket, live edits changing the physics, asteroid launches, debris, both black holes, the rogue planet hitting the Sun, the AI agent, every outage scenario, admin stats | `node tests/e2e.mjs http://localhost:8080` |
 | Load test: ramps concurrent users, records latency, saves CSV and chart | `python loadtest/loadtest.py --url http://localhost:8080 --levels 1,5,10,25,50 --duration 20` |
 | Locust (off-the-shelf alternative with a web UI) | `pip install locust && locust -f loadtest/locustfile.py --host http://localhost:8080` |
 | Live dashboards | `docker compose --profile monitoring up` → Grafana at http://localhost:3000 |
@@ -276,6 +282,7 @@ their health every 2 seconds, and keeps an incident log. **Break** makes a servi
 | `simulation` (all) | Planets freeze and a banner says physics is unavailable. Saving and loading scenarios still work. On restore: "Physics service is back (it was down for N s)" | The realtime service notices the failure once and keeps the session alive |
 | `realtime` | The live view disconnects and the banner says it is reconnecting every 2 s. Login and scenarios still work | Live sessions are independent of the REST services |
 | `scenarios` | The saved-scenario list shows "unavailable" and saving fails. The simulation keeps running | |
+| `agent` | The AI chat says the agent is unavailable. Everything else works normally | |
 | `stats` | Only the admin stats disappear. On restore the numbers catch up, including the requests made during the outage | Usage events wait in Kafka until the stats service reads them again: nothing is lost |
 | **Slow** `simulation` | The animation gets choppy, but nothing breaks | The realtime service skips frames while one is still computing |
 
@@ -312,6 +319,17 @@ docker-compose.yml     Whole stack locally
 - Star positions, magnitudes, colours, constellation and star names: [d3-celestial](https://github.com/ofrohn/d3-celestial) by Olaf Frohn (BSD 3-Clause), loaded from the jsDelivr CDN.
 - 3D rendering: [three.js](https://threejs.org) (MIT).
 
+## AI agent setup (Amazon Bedrock)
+
+Without any setup the agent runs in **offline mode** (a rule-based parser that understands the common requests).
+To use Claude on Amazon Bedrock:
+1. In the AWS console, open **Amazon Bedrock → Model access** and enable an Anthropic Claude model (the default is Claude 3 Haiku).
+2. Locally: put `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN` for temporary credentials) in `.env`, then `docker compose up --build`.
+   On EKS: give the node role the `bedrock:InvokeModel` permission, or put the keys in the `solar-secrets` secret.
+3. Optional: `BEDROCK_MODEL_ID` to pick another model, `AGENT_MODE=offline` to force offline mode.
+
+The chat panel shows which mode answered. If Bedrock fails, the agent automatically answers in offline mode and says why.
+
 ## Configuration
 
 | Variable | Used by | Default |
@@ -323,4 +341,5 @@ docker-compose.yml     Whole stack locally
 | `DATABASE_URL` | gateway, scenarios | in-memory / SQLite |
 | `KAFKA_BROKERS` | gateway, realtime, stats | HTTP fallback to stats |
 | `FPS`, `MAX_SESSIONS` | realtime | 20, 200 |
-| `WORKERS` | simulation | 2 |
+| `WORKERS` | simulation | 1 |
+| `AGENT_MODE`, `BEDROCK_MODEL_ID`, `AWS_*` | agent | `auto` (Bedrock when credentials exist), Claude 3 Haiku |
