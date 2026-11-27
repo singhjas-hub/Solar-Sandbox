@@ -6,6 +6,7 @@ const http = require("http");
 const { URL } = require("url");
 const { WebSocketServer } = require("ws");
 const events = require("./events");
+const chaos = require("./chaos");
 const metrics = require("./metrics")("realtime");
 
 const PORT = Number(process.env.PORT || 8104);
@@ -41,6 +42,22 @@ function callSimulation(method, path, body) {
   });
 }
 
+// Try twice: with several simulation replicas, a retry usually lands on a healthy one,
+// so one replica going down is invisible to users.
+async function callSimulationWithRetry(method, path, body) {
+  try { return await callSimulation(method, path, body); }
+  catch (first) {
+    await new Promise((r) => setTimeout(r, 50));
+    return callSimulation(method, path, body);
+  }
+}
+
+// Collision size the browser draws each body at (same formula as frontend visualRadius at 1x), in AU
+function visibleHitRadius(b) {
+  const mult = b.type === "star" ? 2.5 : b.type === "blackhole" ? 1.6 : 1;
+  return Math.max(0.05, (0.08 + 0.12 * Math.log10((b.radius || 1000) / 1000 + 1)) * mult) / 10;
+}
+
 function emit(session, event) {
   const e = { ...event, session: session.id, user: session.user, sim_day: Math.round(session.t * 10) / 10, ts: Date.now() };
   events.publish("sim-events", e);
@@ -61,9 +78,10 @@ function cleanBody(b) {
 async function handleCommand(session, msg) {
   switch (msg.type) {
     case "load": {
-      const bodies = msg.preset ? (await callSimulation("GET", `/presets/${encodeURIComponent(msg.preset)}`)).bodies : msg.bodies;
+      const bodies = msg.preset ? (await callSimulationWithRetry("GET", `/presets/${encodeURIComponent(msg.preset)}`)).bodies : msg.bodies;
       if (!Array.isArray(bodies) || !bodies.length) throw new Error("nothing to load");
       session.bodies = bodies.map(cleanBody); session.t = 0; session.trailReset = true;
+      session.epoch++; // any frame still being computed belongs to the old scenario: drop it
       emit(session, { type: "loaded", source: msg.preset || "custom", bodies: bodies.length });
       break;
     }
@@ -98,7 +116,26 @@ async function handleCommand(session, msg) {
     case "play": session.running = true; break;
     case "pause": session.running = false; break;
     case "speed": session.daysPerSecond = Math.max(0.1, Math.min(3650, Number(msg.daysPerSecond) || 30)); break;
-    case "collisions": session.collisions = !!msg.enabled; break;
+    case "collisions": // mode: "visible" (what you see touching collides), "real" (true sizes) or "off"
+      session.collisionMode = msg.mode || (msg.enabled === false ? "off" : "visible");
+      break;
+    case "launch": { // throw an asteroid that is aimed to hit `target` after `travelDays`
+      if (!session.bodies.some((b) => b.name === msg.target)) throw new Error(`no body named ${msg.target}`);
+      const radiusKm = Math.max(1, Math.min(2000, Number(msg.radiusKm) || 30));
+      const massMsun = (4 / 3) * Math.PI * (radiusKm * 1000) ** 3 * 2500 / 1.989e30; // rock, 2500 kg/m3
+      const name = `Asteroid ${Math.floor(Math.random() * 9000) + 1000}`;
+      while (session.inFlight) await new Promise((r) => setTimeout(r, 5)); // aim from the current state
+      session.inFlight = true; // hold the simulation still while aiming
+      try {
+        const travel = Math.max(5, Math.min(400, Number(msg.travelDays) || 40));
+        const speed = Math.max(1, Math.min(80, Number(msg.speedKms) || 20)) * 86400 / 1.495978707e8; // km/s -> AU/day
+        const r = await callSimulationWithRetry("POST", "/aim", { bodies: session.bodies, target: msg.target, travel_days: travel, speed,
+          impactor: { name, type: "asteroid", mass: massMsun, radius: radiusKm, color: "#c9b8a0", x: 0, y: 0 } });
+        session.bodies = [...session.bodies, cleanBody(r.body)];
+        emit(session, { type: "launched", name, target: msg.target, impact_in_days: travel, radius_km: radiusKm });
+      } finally { session.inFlight = false; }
+      break;
+    }
     default: throw new Error(`unknown command ${msg.type}`);
   }
   sendFrame(session, []); // show the change straight away, even when paused
@@ -116,35 +153,52 @@ async function tick(session) {
   const daysPerFrame = session.daysPerSecond / FPS;
   const steps = Math.max(1, Math.ceil(daysPerFrame / MAX_DT));
   session.inFlight = true;
-  const sent = session.bodies;
+  const sent = session.bodies, epoch = session.epoch;
   try {
-    const r = await callSimulation("POST", "/step", { bodies: sent, dt: daysPerFrame / steps, steps, collisions: session.collisions });
+    await chaos.delay();
+    const payload = session.collisionMode === "visible" ? sent.map((b) => ({ ...b, hit_radius: visibleHitRadius(b) })) : sent;
+    const r = await callSimulationWithRetry("POST", "/step", { bodies: payload, dt: daysPerFrame / steps, steps, collisions: session.collisionMode !== "off" });
+    if (session.epoch !== epoch) return; // a new scenario was loaded meanwhile
     // bodies added/changed while this frame was computing are kept
     if (session.bodies === sent) session.bodies = r.bodies;
     else session.bodies = mergeEdits(r.bodies, sent, session.bodies);
     session.t += r.elapsed_days;
     for (const ev of r.events) emit(session, ev);
+    if (!session.physicsOk) { // simulation came back: tell the browser once
+      send(session.ws, { type: "status", service: "simulation", ok: true, down_ms: Date.now() - session.physicsDownSince });
+      session.physicsOk = true;
+    }
     sendFrame(session, r.events, r.compute_ms);
   } catch (e) {
-    send(session.ws, { type: "error", error: e.message });
+    if (session.physicsOk) { // tell the browser once, not 20 times a second
+      session.physicsOk = false; session.physicsDownSince = Date.now();
+      send(session.ws, { type: "status", service: "simulation", ok: false, error: e.message });
+      emit(session, { type: "service-outage", service: "simulation", error: e.message });
+    }
   } finally { session.inFlight = false; }
 }
 
+// A frame was computing while the user edited something: take the stepped state and re-apply
+// only the fields the user actually changed (e.g. the new mass), nothing else.
 function mergeEdits(stepped, before, now) {
-  const beforeNames = new Set(before.map((b) => b.name));
+  const beforeByName = new Map(before.map((b) => [b.name, b]));
   const steppedByName = new Map(stepped.map((b) => [b.name, b]));
   return now.map((b) => {
-    const s = steppedByName.get(b.name);
-    if (!beforeNames.has(b.name) || !s) return b; // newly added
-    const edited = before.find((x) => x.name === b.name) !== b;
-    return edited ? { ...s, ...b, x: s.x, y: s.y, z: s.z } : s;
-  }).filter((b) => steppedByName.has(b.name) || !beforeNames.has(b.name));
+    const s = steppedByName.get(b.name), old = beforeByName.get(b.name);
+    if (!old || !s) return b; // newly added
+    if (old === b) return s;  // untouched
+    const changed = {};
+    for (const k of Object.keys(b)) if (b[k] !== old[k]) changed[k] = b[k];
+    return { ...s, ...changed };
+  }).filter((b) => steppedByName.has(b.name) || !beforeByName.has(b.name));
 }
 
 // ------------------------------------------------------------------ servers
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://x");
   const json = (s, b) => { res.writeHead(s, { "content-type": "application/json" }); res.end(JSON.stringify(b)); };
+  if (url.pathname === "/chaos") return chaos.handle(req, res, INTERNAL_TOKEN, "realtime");
+  if (chaos.isDown() && url.pathname !== "/metrics") return json(503, { error: "realtime is down (simulated outage)" });
   if (url.pathname === "/health") return json(200, { status: "ok", service: "realtime", sessions: sessions.size });
   if (url.pathname === "/metrics") {
     res.writeHead(200, { "content-type": "text/plain" });
@@ -165,10 +219,11 @@ server.on("upgrade", (req, socket, head) => {
   if (url.pathname !== "/stream" || (INTERNAL_TOKEN && req.headers["x-internal-token"] !== INTERNAL_TOKEN) || !req.headers["x-user-id"]) {
     return socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
   }
-  if (sessions.size >= MAX_SESSIONS) return socket.end("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+  if (sessions.size >= MAX_SESSIONS || chaos.isDown()) return socket.end("HTTP/1.1 503 Service Unavailable\r\n\r\n");
   wss.handleUpgrade(req, socket, head, (ws) => {
     const session = { id: `${process.env.HOSTNAME || "local"}-${nextId++}`, user: req.headers["x-user-id"], ws,
-      bodies: [], t: 0, running: false, daysPerSecond: 30, collisions: true, inFlight: false, started: Date.now() };
+      bodies: [], t: 0, running: false, daysPerSecond: 30, collisionMode: "visible", inFlight: false, started: Date.now(),
+      physicsOk: true, physicsDownSince: 0, epoch: 0 };
     sessions.set(session.id, session);
     session.timer = setInterval(() => tick(session), 1000 / FPS);
     send(ws, { type: "hello", session: session.id, fps: FPS });
@@ -181,6 +236,11 @@ server.on("upgrade", (req, socket, head) => {
     });
     ws.on("close", () => { clearInterval(session.timer); sessions.delete(session.id); });
   });
+});
+
+// simulated crash: drop every live connection (browsers will try to reconnect)
+chaos.onChange((mode) => {
+  if (mode === "down") for (const s of sessions.values()) s.ws.close(1012, "realtime service down");
 });
 
 events.init("realtime");
