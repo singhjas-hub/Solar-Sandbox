@@ -54,9 +54,21 @@ async function callSimulationWithRetry(method, path, body) {
 
 // Collision size the browser draws each body at (same formula as frontend visualRadius at 1x), in AU
 function visibleHitRadius(b) {
+  if (b.type === "fragment" || b.type === "debris") return undefined; // tiny: real size
   const mult = b.type === "star" ? 2.5 : b.type === "blackhole" ? 1.6 : 1;
-  return Math.max(0.05, (0.08 + 0.12 * Math.log10((b.radius || 1000) / 1000 + 1)) * mult) / 10;
+  const drawn = Math.max(0.05, (0.08 + 0.12 * Math.log10((b.radius || 1000) / 1000 + 1)) * mult) / 10;
+  return Math.max(drawn, (b.radius || 0) / 1.495978707e8); // a supermassive black hole is drawn at its real horizon size
 }
+
+// Debris and fragments pile up; keep the newest few hundred so frames stay small and fast
+const MAX_PIECES = 220;
+function prunePieces(bodies) {
+  const pieces = bodies.filter((b) => b.type === "debris" || b.type === "fragment");
+  if (pieces.length <= MAX_PIECES) return bodies;
+  const drop = new Set(pieces.slice(0, pieces.length - MAX_PIECES).map((b) => b.name));
+  return bodies.filter((b) => !drop.has(b.name));
+}
+const quiet = (ev) => ev.type === "collision" && (["fragment", "debris"].includes(ev.absorbed_type) || ev.absorbed.startsWith("Belt-"));
 
 function emit(session, event) {
   const e = { ...event, session: session.id, user: session.user, sim_day: Math.round(session.t * 10) / 10, ts: Date.now() };
@@ -78,8 +90,10 @@ function cleanBody(b) {
 async function handleCommand(session, msg) {
   switch (msg.type) {
     case "load": {
-      const bodies = msg.preset ? (await callSimulationWithRetry("GET", `/presets/${encodeURIComponent(msg.preset)}`)).bodies : msg.bodies;
+      const preset = msg.preset ? await callSimulationWithRetry("GET", `/presets/${encodeURIComponent(msg.preset)}`) : null;
+      const bodies = preset ? preset.bodies : msg.bodies;
       if (!Array.isArray(bodies) || !bodies.length) throw new Error("nothing to load");
+      if (preset && preset.speed) session.daysPerSecond = preset.speed; // e.g. slow motion for the supermassive black hole
       session.bodies = bodies.map(cleanBody); session.t = 0; session.trailReset = true;
       session.epoch++; // any frame still being computed belongs to the old scenario: drop it
       emit(session, { type: "loaded", source: msg.preset || "custom", bodies: bodies.length });
@@ -157,13 +171,15 @@ async function tick(session) {
   try {
     await chaos.delay();
     const payload = session.collisionMode === "visible" ? sent.map((b) => ({ ...b, hit_radius: visibleHitRadius(b) })) : sent;
-    const r = await callSimulationWithRetry("POST", "/step", { bodies: payload, dt: daysPerFrame / steps, steps, collisions: session.collisionMode !== "off" });
+    const r = await callSimulationWithRetry("POST", "/step", { bodies: payload, dt: daysPerFrame / steps, steps,
+      collisions: session.collisionMode !== "off", effects: session.collisionMode !== "off" });
+    r.bodies = prunePieces(r.bodies);
     if (session.epoch !== epoch) return; // a new scenario was loaded meanwhile
     // bodies added/changed while this frame was computing are kept
     if (session.bodies === sent) session.bodies = r.bodies;
     else session.bodies = mergeEdits(r.bodies, sent, session.bodies);
     session.t += r.elapsed_days;
-    for (const ev of r.events) emit(session, ev);
+    for (const ev of r.events) if (!quiet(ev)) emit(session, ev); // the browser still gets every event in the frame
     if (!session.physicsOk) { // simulation came back: tell the browser once
       send(session.ws, { type: "status", service: "simulation", ok: true, down_ms: Date.now() - session.physicsDownSince });
       session.physicsOk = true;
@@ -183,7 +199,7 @@ async function tick(session) {
 function mergeEdits(stepped, before, now) {
   const beforeByName = new Map(before.map((b) => [b.name, b]));
   const steppedByName = new Map(stepped.map((b) => [b.name, b]));
-  return now.map((b) => {
+  const merged = now.map((b) => {
     const s = steppedByName.get(b.name), old = beforeByName.get(b.name);
     if (!old || !s) return b; // newly added
     if (old === b) return s;  // untouched
@@ -191,6 +207,10 @@ function mergeEdits(stepped, before, now) {
     for (const k of Object.keys(b)) if (b[k] !== old[k]) changed[k] = b[k];
     return { ...s, ...changed };
   }).filter((b) => steppedByName.has(b.name) || !beforeByName.has(b.name));
+  // bodies the physics just created (impact debris, tidal fragments)
+  const have = new Set(merged.map((b) => b.name));
+  for (const b of stepped) if (!beforeByName.has(b.name) && !have.has(b.name)) merged.push(b);
+  return merged;
 }
 
 // ------------------------------------------------------------------ servers
