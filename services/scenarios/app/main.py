@@ -18,6 +18,7 @@ from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
 from .db import Store
+from .chaos import apply_chaos, chaos_endpoint
 from .metrics import Metrics
 from .models import Body
 
@@ -46,9 +47,10 @@ class InternalAuth(BaseHTTPMiddleware):
         if request.url.path not in ("/health", "/metrics"):
             if INTERNAL_TOKEN and request.headers.get("x-internal-token") != INTERNAL_TOKEN:
                 return JSONResponse({"error": "forbidden: internal token required"}, status_code=403)
-            if not request.headers.get("x-user-id"):
+            if not request.headers.get("x-user-id") and request.url.path != "/chaos":
                 return JSONResponse({"error": "missing user identity"}, status_code=401)
-        response = await call_next(request)
+        outage = await apply_chaos(request.url.path)
+        response = outage or await call_next(request)
         route = request.scope.get("route")
         metrics.observe(request.method, getattr(route, "path", request.url.path),
                         response.status_code, time.perf_counter() - start)
@@ -132,6 +134,7 @@ app = Starlette(
     routes=[
         Route("/health", health),
         Route("/metrics", prom),
+        Route("/chaos", chaos_endpoint, methods=["GET", "POST"]),
         Route("/scenarios", list_scenarios, methods=["GET"]),
         Route("/scenarios", create_scenario, methods=["POST"]),
         Route("/scenarios/{sid}", get_scenario, methods=["GET"]),

@@ -26,6 +26,15 @@ spec:
             requests: { cpu: 100m, memory: 128Mi }
             limits: { cpu: 500m, memory: 512Mi }
 ---
+# Headless service: DNS returns every pod's address, so the gateway's outage demo can reach each copy
+apiVersion: v1
+kind: Service
+metadata: { name: stats-pods, namespace: solar-sandbox }
+spec:
+  clusterIP: None
+  selector: { app: stats }
+  ports: [{ port: 8000 }]
+---
 apiVersion: v1
 kind: Service
 metadata: { name: stats, namespace: solar-sandbox }

@@ -29,3 +29,7 @@ data:
   SCENARIOS_URL: http://scenarios:8000
   STATS_URL: http://stats:8000
   REALTIME_URL: http://realtime:8000
+  SIMULATION_PODS_HOST: simulation-pods
+  SCENARIOS_PODS_HOST: scenarios-pods
+  STATS_PODS_HOST: stats-pods
+  REALTIME_PODS_HOST: realtime-pods

@@ -39,7 +39,7 @@ services:
     build: ./services/simulation
     environment:
       <<: *common-env
-      WORKERS: 2
+      WORKERS: 1
     deploy:
       replicas: 2   # two copies behind Docker's built-in load balancing
 

@@ -8,6 +8,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const { URL } = require("url");
+const dns = require("dns").promises;
 
 const auth = require("./auth");
 const events = require("./events");
@@ -45,6 +46,8 @@ const ROUTES = [
   { method: "GET", path: "/api/admin/events", auth: "admin", upstream: "stats", to: "/events" },
   { method: "GET", path: "/api/admin/sessions", auth: "admin", upstream: "realtime", to: "/sessions" },
   { method: "GET", path: "/api/admin/health", auth: "admin", handler: servicesHealth },
+  { method: "GET", path: "/api/admin/chaos", auth: "admin", handler: chaosStatus },
+  { method: "POST", path: "/api/admin/chaos", auth: "admin", handler: chaosSet },
 ];
 const STREAM_PATH = "/api/stream"; // WebSocket, proxied to the realtime service
 
@@ -131,6 +134,62 @@ async function servicesHealth(req, res) {
   })));
   results.gateway = { up: true, events: events.mode() };
   send(res, 200, results);
+}
+
+// ------------------------------------------------------------------ outage demo ("chaos")
+// Each internal service has a /chaos switch. The gateway finds every replica of a service
+// (Docker/Kubernetes DNS returns one address per replica; in Kubernetes via the headless
+// "<name>-pods" service) so you can break one copy or all of them.
+const CHAOS_SERVICES = ["simulation", "scenarios", "realtime", "stats"];
+
+async function replicas(service) {
+  const base = new URL(UPSTREAMS[service]);
+  const host = process.env[`${service.toUpperCase()}_PODS_HOST`] || base.hostname;
+  try {
+    const addrs = await dns.lookup(host, { all: true, family: 4 });
+    return [...new Set(addrs.map((a) => a.address))].map((ip) => `http://${ip}:${base.port || 80}`);
+  } catch { return [base.origin]; }
+}
+
+function internalCall(method, url, body) {
+  return new Promise((resolve) => {
+    const data = body ? JSON.stringify(body) : null;
+    const req = http.request(url, { method, timeout: 2500, headers: { "content-type": "application/json",
+      "x-internal-token": INTERNAL_TOKEN, ...(data ? { "content-length": Buffer.byteLength(data) } : {}) } }, (r) => {
+      let d = ""; r.on("data", (c) => (d += c));
+      r.on("end", () => { try { resolve({ status: r.statusCode, body: JSON.parse(d) }); } catch { resolve({ status: r.statusCode, body: null }); } });
+    });
+    req.on("timeout", () => req.destroy());
+    req.on("error", () => resolve({ status: 0, body: null }));
+    req.end(data);
+  });
+}
+
+async function chaosStatus(req, res) {
+  const out = {};
+  await Promise.all(CHAOS_SERVICES.map(async (svc) => {
+    const urls = await replicas(svc);
+    out[svc] = await Promise.all(urls.map(async (u) => {
+      const t = Date.now();
+      const [c, h] = await Promise.all([internalCall("GET", `${u}/chaos`), internalCall("GET", `${u}/health`)]);
+      return { address: u, pod: c.body && c.body.pod, mode: c.body ? c.body.mode : "unreachable",
+        since: c.body && c.body.since, healthy: h.status === 200, ms: Date.now() - t };
+    }));
+  }));
+  out.gateway = [{ address: "self", pod: process.env.HOSTNAME || "local", mode: "normal", healthy: true, events: events.mode() }];
+  send(res, 200, out);
+}
+
+async function chaosSet(req, res) {
+  let body;
+  try { body = await readJson(req); } catch { return send(res, 400, { error: "body must be JSON" }); }
+  const { service, mode = "normal", latency_ms, scope = "all" } = body;
+  if (!CHAOS_SERVICES.includes(service)) return send(res, 400, { error: `service must be one of ${CHAOS_SERVICES.join(", ")}` });
+  let urls = await replicas(service);
+  if (scope === "one") urls = urls.slice(0, 1);
+  const results = await Promise.all(urls.map((u) => internalCall("POST", `${u}/chaos`, { mode, latency_ms })));
+  events.publish("sim-events", { type: "chaos", service, mode, scope, replicas: urls.length, user: req.user.sub, ts: Date.now() });
+  send(res, 200, { service, mode, scope, affected: results.filter((r) => r.status === 200).length, replicas: urls.length });
 }
 
 // ------------------------------------------------------------------ proxy

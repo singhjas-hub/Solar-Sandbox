@@ -3,6 +3,7 @@
 const http = require("http");
 const { URL } = require("url");
 const metrics = require("./metrics")("stats");
+const chaos = require("./chaos");
 
 const PORT = Number(process.env.PORT || 8103);
 const INTERNAL_TOKEN = process.env.INTERNAL_TOKEN || "";
@@ -74,7 +75,9 @@ const server = http.createServer((req, res) => {
   const t = process.hrtime.bigint();
   const url = new URL(req.url, "http://x");
   res.on("finish", () => metrics.observe(req.method, url.pathname, res.statusCode, Number(process.hrtime.bigint() - t) / 1e9));
-  if (url.pathname === "/health") return send(res, 200, { status: "ok", service: "stats" });
+  if (url.pathname === "/chaos") return chaos.handle(req, res, INTERNAL_TOKEN, "stats");
+  if (chaos.isDown() && url.pathname !== "/metrics") return send(res, 503, { error: "stats is down (simulated outage)" });
+  if (url.pathname === "/health") return send(res, 200, { status: "ok", service: "stats", lag_note: "catches up from Kafka after an outage" });
   if (url.pathname === "/metrics") return send(res, 200, metrics.render());
   if (INTERNAL_TOKEN && req.headers["x-internal-token"] !== INTERNAL_TOKEN) return send(res, 403, { error: "forbidden: internal token required" });
 
@@ -86,18 +89,28 @@ const server = http.createServer((req, res) => {
   // everything else is admin data: the gateway already checked the role, check it again here
   if (req.headers["x-user-role"] !== "admin") return send(res, 403, { error: "admin role required" });
   const limit = Math.min(Number(url.searchParams.get("limit") || 50), 500);
-  if (req.method === "GET" && url.pathname === "/stats") return send(res, 200, summary());
+  if (req.method === "GET" && url.pathname === "/stats") return chaos.delay().then(() => send(res, 200, summary()));
   if (req.method === "GET" && url.pathname === "/usage/recent") return send(res, 200, { usage: recentUsage.slice(-limit).reverse() });
   if (req.method === "GET" && url.pathname === "/events") return send(res, 200, { events: simEvents.slice(-limit).reverse() });
   send(res, 404, { error: "no such endpoint" });
 });
 
+let consumer = null;
+const TOPICS = ["usage-events", "sim-events"];
+// While "down" the consumer stops reading. Kafka keeps the events, so after recovery the stats
+// service reads everything it missed and the numbers catch up: nothing is lost.
+chaos.onChange((mode) => {
+  if (!consumer) return;
+  if (mode === "down") consumer.pause(TOPICS.map((topic) => ({ topic })));
+  else consumer.resume(TOPICS.map((topic) => ({ topic })));
+});
+
 async function startKafka() {
   const { Kafka, logLevel } = require("kafkajs");
   const kafka = new Kafka({ clientId: "stats", brokers: BROKERS, logLevel: logLevel.WARN, retry: { retries: 15 } });
-  const consumer = kafka.consumer({ groupId: `stats-${process.env.HOSTNAME || "local"}-${startedAt}` });
+  consumer = kafka.consumer({ groupId: `stats-${process.env.HOSTNAME || "local"}-${startedAt}` });
   await consumer.connect();
-  for (const topic of ["usage-events", "sim-events"]) await consumer.subscribe({ topic, fromBeginning: true });
+  for (const topic of TOPICS) await consumer.subscribe({ topic, fromBeginning: true });
   await consumer.run({ eachMessage: async ({ topic, message }) => {
     try { ingest(topic, JSON.parse(message.value.toString())); } catch { /* skip bad message */ }
   } });

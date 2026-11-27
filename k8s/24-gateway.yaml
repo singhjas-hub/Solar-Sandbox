@@ -35,6 +35,14 @@ spec:
               valueFrom: { configMapKeyRef: { name: solar-config, key: STATS_URL } }
             - name: REALTIME_URL
               valueFrom: { configMapKeyRef: { name: solar-config, key: REALTIME_URL } }
+            - name: SIMULATION_PODS_HOST
+              valueFrom: { configMapKeyRef: { name: solar-config, key: SIMULATION_PODS_HOST } }
+            - name: SCENARIOS_PODS_HOST
+              valueFrom: { configMapKeyRef: { name: solar-config, key: SCENARIOS_PODS_HOST } }
+            - name: STATS_PODS_HOST
+              valueFrom: { configMapKeyRef: { name: solar-config, key: STATS_PODS_HOST } }
+            - name: REALTIME_PODS_HOST
+              valueFrom: { configMapKeyRef: { name: solar-config, key: REALTIME_PODS_HOST } }
             - { name: PORT, value: "8080" }
           readinessProbe: { httpGet: { path: /health, port: 8080 }, periodSeconds: 5 }
           livenessProbe: { httpGet: { path: /health, port: 8080 }, initialDelaySeconds: 20, periodSeconds: 10 }
