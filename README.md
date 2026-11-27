@@ -30,10 +30,14 @@ Prometheus/Grafana monitoring and a load-testing tool to demonstrate scaling.
 | | |
 |---|---|
 | **360° 3D view** | Three.js scene: drag to rotate, scroll to zoom, right-drag to pan, click a body to inspect or follow it |
+| **Fly with the keyboard** | <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> to fly, <kbd>Q</kbd>/<kbd>E</kbd> down/up, arrow keys to look around, <kbd>Shift</kbd> to go faster, <kbd>R</kbd> to reset the view |
+| **Realistic planets** | Photo textures, real axial tilts and spin (Uranus on its side, Venus backwards), Earth's clouds and atmosphere, Saturn's rings, glowing Sun |
+| **Real night sky** | ~5,000 real stars with true colours, constellation and bright-star names, and the Milky Way |
 | **Real physics** | N-body gravity (velocity Verlet integrator), real planet masses, distances and orbital tilts; Earth takes 365 days to orbit |
 | **Experiments** | Add planets, asteroids, comets, stars or black holes on circular, falling, escaping or backwards orbits; change mass or speed mid-run |
 | **Collisions** | Bodies that touch merge (momentum is conserved) and a collision event is broadcast |
-| **Presets** | Real solar system, heavy Jupiter (10x), binary suns, rogue planet fly-through |
+| **Presets** | Real solar system, rogue planet fly-by (10x Jupiter), rogue brown dwarf, Jupiter turned into a star (80x), binary suns |
+| **Orbit read-outs** | The inspector shows each body's orbit size, eccentricity, year length and whether it's escaping; you get a notification when something is flung out or captured |
 | **Saved scenarios** | Save, share publicly, load and delete your own setups (PostgreSQL) |
 | **Accounts and access control** | Register/login with JWT; user and admin roles; per-user rate limiting; internal services reject anything that doesn't come through the gateway |
 | **Usage statistics** | Every endpoint call is recorded (latency, status, user) through Kafka; admins see count, errors and avg/p50/p95/p99 latency per endpoint |
@@ -160,7 +164,7 @@ Send the token as `Authorization: Bearer <token>`.
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | GET | `/api/presets` | user | List of preset scenarios |
-| GET | `/api/presets/{id}` | user | Bodies for a preset (`solar-system`, `heavy-jupiter`, `binary-suns`, `rogue-planet`) |
+| GET | `/api/presets/{id}` | user | Bodies for a preset (`solar-system`, `rogue-planet`, `rogue-star`, `jupiter-star`, `binary-suns`) |
 | POST | `/api/simulate/step` | user | Advance bodies: `{"bodies":[...], "dt":1, "steps":365, "collisions":true, "include_energy":false}` → `{"bodies","events","elapsed_days","compute_ms","pod"}`. Max 200 bodies, 5000 steps. `422` on invalid input |
 
 A **body** looks like this:
@@ -230,8 +234,9 @@ curl -s -X POST localhost:8080/api/scenarios -H "Authorization: Bearer $TOKEN" -
         {"name":"Earth","mass":3e-6,"radius":6371,"x":1.5,"y":0,"vx":0,"vy":0.0140}]}'
 ```
 
-**3. In the browser:** pick "A rogue gas giant passes through the solar system", press Play, set the speed to about 300
-days/s and watch the orbits scatter. Click Jupiter, press **x10** and see how the asteroid you added reacts.
+**3. In the browser:** pick "A rogue planet 10x Jupiter's mass swings past Earth" and press **Load preset**. Click
+Earth to watch its eccentricity jump from 0 to about 0.4 as the rogue passes. Or click the Sun and press **x0.1**: with
+the Sun's gravity gone, every planet flies off and you get a notification for each one.
 
 **4. As admin:** `curl -s localhost:8080/api/admin/stats -H "Authorization: Bearer $ADMIN_TOKEN"` returns the
 per-endpoint statistics, the same data as the **Admin stats** window in the UI.
@@ -240,8 +245,8 @@ per-endpoint statistics, the same data as the **Admin stats** window in the UI.
 
 | What | Command |
 |---|---|
-| Physics unit tests (orbit period, energy conservation, collisions) | `cd services/simulation && pytest -q` |
-| End-to-end test of the running system (28 checks: auth, access control, physics, scenarios, WebSocket, admin stats) | `node tests/e2e.mjs http://localhost:8080` |
+| Physics unit tests (11): orbit period, energy and momentum conservation, collisions, Kepler's third law, and that each "what if" preset really disturbs the planets | `cd services/simulation && pytest -q` |
+| End-to-end test of the running system (33 checks: auth, access control, physics, scenarios, WebSocket, live edits changing the physics, admin stats) | `node tests/e2e.mjs http://localhost:8080` |
 | Load test: ramps concurrent users, records latency, saves CSV and chart | `python loadtest/loadtest.py --url http://localhost:8080 --levels 1,5,10,25,50 --duration 20` |
 | Locust (off-the-shelf alternative with a web UI) | `pip install locust && locust -f loadtest/locustfile.py --host http://localhost:8080` |
 | Live dashboards | `docker compose --profile monitoring up` → Grafana at http://localhost:3000 |
@@ -268,6 +273,12 @@ scripts/               Build-push-deploy scripts for AWS
 tests/e2e.mjs          End-to-end test through the gateway
 docker-compose.yml     Whole stack locally
 ```
+
+## Credits
+
+- Planet, Sun, ring and Milky Way textures: [Solar System Scope](https://www.solarsystemscope.com/textures/), licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Downloaded when the gateway image is built.
+- Star positions, magnitudes, colours, constellation and star names: [d3-celestial](https://github.com/ofrohn/d3-celestial) by Olaf Frohn (BSD 3-Clause), loaded from the jsDelivr CDN.
+- 3D rendering: [three.js](https://threejs.org) (MIT).
 
 ## Configuration
 
