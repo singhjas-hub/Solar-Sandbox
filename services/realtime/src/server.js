@@ -172,10 +172,12 @@ server.on("upgrade", (req, socket, head) => {
     sessions.set(session.id, session);
     session.timer = setInterval(() => tick(session), 1000 / FPS);
     send(ws, { type: "hello", session: session.id, fps: FPS });
-    ws.on("message", async (raw) => {
+    // commands run strictly one after another (a "load" must finish before the next edit applies)
+    let queue = Promise.resolve();
+    ws.on("message", (raw) => {
       let msg;
       try { msg = JSON.parse(raw); } catch { return send(ws, { type: "error", error: "messages must be JSON" }); }
-      try { await handleCommand(session, msg); } catch (e) { send(ws, { type: "error", error: e.message }); }
+      queue = queue.then(() => handleCommand(session, msg)).catch((e) => send(ws, { type: "error", error: e.message }));
     });
     ws.on("close", () => { clearInterval(session.timer); sessions.delete(session.id); });
   });

@@ -81,6 +81,53 @@ check("receives streamed frames", streamResult.frames > 20, JSON.stringify(strea
 check("simulated time advances", streamResult.maxT > 300, `t=${streamResult.maxT}`);
 check("body added mid-run appears", streamResult.added);
 
+console.log("-- live edits really change the physics");
+// helper: open a stream, run some commands, collect frames for `ms`, then close
+function liveRun(setup, ms) {
+  return new Promise((resolve) => {
+    const ws = new WebSocket(`${wsUrl}?token=${token}`);
+    const frames = [];
+    ws.onmessage = (m) => {
+      const msg = JSON.parse(m.data);
+      if (msg.type === "hello") setup((c) => ws.send(JSON.stringify(c)));
+      if (msg.type === "frame") frames.push(msg);
+    };
+    setTimeout(() => { ws.close(); resolve(frames); }, ms);
+  });
+}
+const earthDist = (f) => { const e = f.bodies.find((b) => b.name === "Earth"), s = f.bodies.find((b) => b.name === "Sun");
+  return e && s ? Math.hypot(e.x - s.x, e.y - s.y, e.z - s.z) : NaN; };
+
+let frames = await liveRun((send) => { send({ type: "load", preset: "solar-system" }); send({ type: "speed", daysPerSecond: 300 });
+  send({ type: "update", name: "Sun", changes: { mass: 0.1 } }); send({ type: "play" }); }, 3000);
+let last = frames[frames.length - 1];
+check("shrinking the Sun to 10% lets Earth fly away", earthDist(last) > 3, `Earth at ${earthDist(last).toFixed(2)} AU after ${last && last.t.toFixed(0)} days`);
+
+frames = await liveRun((send) => { send({ type: "load", preset: "solar-system" }); send({ type: "speed", daysPerSecond: 150 });
+  send({ type: "play" }); // change Earth's mass and Jupiter's mass while the simulation is already running
+  setTimeout(() => send({ type: "update", name: "Jupiter", changes: { mass: 0.5 } }), 800); }, 3500);
+last = frames[frames.length - 1];
+const jup = last.bodies.find((b) => b.name === "Jupiter");
+check("mid-run mass change sticks", jup && Math.abs(jup.mass - 0.5) < 1e-9, JSON.stringify(jup && jup.mass));
+
+frames = await liveRun((send) => { send({ type: "load", preset: "solar-system" }); send({ type: "speed", daysPerSecond: 200 }); send({ type: "play" });
+  setTimeout(() => send({ type: "update", name: "Earth", changes: { velocityScale: 1.3 } }), 700); }, 3500);
+const dists = frames.map(earthDist).filter(Number.isFinite);
+check("speeding Earth up 30% stretches its orbit", Math.max(...dists) > 1.6, `max distance ${Math.max(...dists).toFixed(2)} AU`);
+
+frames = await liveRun((send) => { send({ type: "load", preset: "rogue-planet" }); send({ type: "speed", daysPerSecond: 400 }); send({ type: "play" }); }, 4500);
+last = frames[frames.length - 1];
+const ed = frames.map(earthDist).filter(Number.isFinite);
+check("rogue planet pushes Earth off its circular orbit", Math.max(...ed) - Math.min(...ed.slice(-15)) > 0.25 || Math.max(...ed) > 1.25,
+  `Earth distance ranged ${Math.min(...ed).toFixed(2)}-${Math.max(...ed).toFixed(2)} AU over ${last && last.t.toFixed(0)} days`);
+
+frames = await liveRun((send) => { send({ type: "load", bodies: [
+  { name: "A", type: "planet", mass: 1e-3, radius: 8e6, x: -0.3, y: 0, z: 0, vx: 0.02, vy: 0, vz: 0 },
+  { name: "B", type: "planet", mass: 1e-3, radius: 8e6, x: 0.3, y: 0, z: 0, vx: -0.02, vy: 0, vz: 0 }] });
+  send({ type: "speed", daysPerSecond: 20 }); send({ type: "play" }); }, 2500);
+last = frames[frames.length - 1];
+check("head-on collision merges the two bodies", last && last.bodies.length === 1 && Math.abs(last.bodies[0].mass - 2e-3) < 1e-9);
+
 console.log("-- admin usage statistics");
 const adminToken = (await api("POST", "/api/auth/login", { body: ADMIN })).data?.token;
 check("admin login", !!adminToken);
