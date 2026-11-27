@@ -4,7 +4,8 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { CSS2DRenderer, CSS2DObject } from "three/addons/renderers/CSS2DRenderer.js";
 import { createSky } from "./sky.js";
-import { buildBodyModel } from "./bodies.js";
+import { buildBodyModel, isBeltAsteroid } from "./bodies.js";
+import { createFx } from "./fx.js";
 
 const G = 2.959122082855911e-4;      // AU^3 / (Msun day^2), same as the physics service
 const EARTH_MASS = 3.003e-6;          // in solar masses
@@ -48,9 +49,11 @@ const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.minDistance = 0.5;
 controls.maxDistance = 6000;
+controls.zoomSpeed = 1.8;
 
 scene.add(new THREE.AmbientLight(0xffffff, 0.07));
 const sky = createSky(scene);
+const fx = createFx(scene, camera);
 
 addEventListener("resize", () => {
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
@@ -86,7 +89,8 @@ function makeVisual(b) {
   const trail = new THREE.Line(trailGeo, new THREE.LineBasicMaterial({ color: b.type === "star" ? "#ffcc66" : b.color, transparent: true, opacity: 0.4 }));
   trail.frustumCulled = false;
   scene.add(group, trail);
-  return { group, model, mesh: model.mesh, label, trail, count: 0, prev: toScene(b), curr: toScene(b), body: b };
+  const belt = isBeltAsteroid(b);
+  return { group, model, mesh: model.mesh, label, trail, belt, heat: 0, count: 0, prev: toScene(b), curr: toScene(b), body: b };
 }
 
 function resizeVisual(v) {
@@ -119,6 +123,7 @@ function applyFrame(msg) {
   const now = performance.now();
   frameInterval = Math.min(200, Math.max(20, now - frameTime || 50));
   frameTime = now;
+  for (const ev of msg.events || []) if (ev.type === "collision") showImpact(ev);
   const names = new Set(msg.bodies.map((b) => b.name));
   for (const name of [...visuals.keys()]) if (!names.has(name)) removeVisual(name);
   for (const b of msg.bodies) {
@@ -129,7 +134,7 @@ function applyFrame(msg) {
     toScene(b, v.curr);
     v.body = b;
     resizeVisual(v);
-    if (msg.running && $("trails").checked) pushTrail(v, v.curr);
+    if (msg.running && $("trails").checked && !v.belt) pushTrail(v, v.curr);
   }
   lastBodies = msg.bodies;
   checkEscapes(msg);
@@ -152,6 +157,46 @@ function checkEscapes(msg) {
     if (v.wasBound === undefined && Math.abs(v.boundFrames) >= 5) v.wasBound = bound;
     if (v.wasBound === true && v.boundFrames <= -10) { v.wasBound = false; toast(`🚀 ${b.name} has been flung out of orbit around ${star.name}!`); }
     if (v.wasBound === false && v.boundFrames >= 10) { v.wasBound = true; toast(`🪐 ${b.name} was captured into orbit around ${star.name}`); }
+  }
+}
+
+// Explosion where two bodies met (sized by what collided), the survivor flares or glows red-hot,
+// and a notification with the impact speed and energy
+function impactTier(ev) {
+  const starInvolved = ev.survivor_type === "star" || ev.absorbed_type === "star";
+  if (ev.absorbed_type === "star" || (starInvolved && ev.absorbed_type === "planet") || ev.mass_ratio > 0.05) return "cataclysm";
+  if (ev.absorbed_type === "planet" || ev.absorbed_type === "moon" || ev.mass_ratio > 1e-4) return "planetary";
+  return "small";
+}
+// Huge numbers are meaningless, so compare with the asteroid that killed the dinosaurs (~100 million megatons)
+function bigNumber(x) {
+  for (const [v, w] of [[1e12, "trillion"], [1e9, "billion"], [1e6, "million"], [1e3, "thousand"]]) if (x >= v && x < v * 1000) return `${+(x / v).toPrecision(2)} ${w}`;
+  if (x >= 1e15) { const e = Math.floor(Math.log10(x)); return `${+(x / 10 ** e).toPrecision(2)}×10^${e}`; }
+  return `${+x.toPrecision(2)}`;
+}
+function describeEnergy(mt) {
+  const dino = mt / 1e8;
+  if (dino >= 2) return `${bigNumber(dino)} times the energy of the asteroid that killed the dinosaurs`;
+  if (dino >= 0.5) return "about the energy of the asteroid that killed the dinosaurs";
+  return `${bigNumber(mt)} megatons of energy`;
+}
+
+function showImpact(ev) {
+  const absorbed = visuals.get(ev.absorbed), survivor = visuals.get(ev.survivor);
+  const tier = impactTier(ev);
+  const sizes = [absorbed, survivor].filter(Boolean).map((v) => visualRadius(v.body));
+  const size = Math.max(0.2, ...sizes) * (tier === "small" ? 0.8 : 1);
+  const intoStar = ev.survivor_type === "star";
+  fx.explode(toScene(ev), { size, tier, follow: survivor ? survivor.group : null,
+    color: intoStar ? 0xfff2c0 : 0xff8a3a, debrisColor: absorbed ? absorbed.body.color : "#ffaa66" });
+  if (survivor) {
+    if (intoStar) survivor.flare = Math.max(survivor.flare || 0, tier === "small" ? 0.35 : 1);
+    else survivor.heat = tier === "small" ? 0.6 : 1;
+  }
+  if (!(absorbed && absorbed.belt)) {
+    const energy = describeEnergy(ev.energy_megatons);
+    const verb = tier === "cataclysm" ? "was destroyed by" : "crashed into";
+    toast(`💥 ${ev.absorbed} ${verb} ${ev.survivor} at ${fmt(ev.impact_speed_kms)} km/s: ${energy}`, 8000);
   }
 }
 
@@ -187,7 +232,7 @@ function fly(dt) {
   let nearest = Infinity;
   for (const v of visuals.values()) nearest = Math.min(nearest, camera.position.distanceTo(v.group.position));
   if (!Number.isFinite(nearest)) nearest = 50;
-  const speed = THREE.MathUtils.clamp(nearest * 0.6, 0.4, 2500) * (shiftHeld ? 4 : 1);
+  const speed = THREE.MathUtils.clamp(nearest * 1.6, 1.5, 8000) * (shiftHeld ? 5 : 1);
   camera.getWorldDirection(_fwd);
   _right.crossVectors(_fwd, camera.up).normalize();
   _move.set(0, 0, 0)
@@ -231,9 +276,20 @@ function animate() {
   for (const v of visuals.values()) if (v.body.type === "star" && (!star || v.body.mass > star.body.mass)) star = v;
   for (const v of visuals.values()) {
     v.group.position.lerpVectors(v.prev, v.curr, alpha);
-    v.label.visible = showLabels;
-    v.trail.visible = showTrails;
+    // asteroids only get a name tag when selected, so the belt doesn't bury the planets in labels
+    v.label.visible = showLabels && (v.body.type !== "asteroid" || selected === v.body.name);
+    v.trail.visible = showTrails && !v.belt;
     v.model.update(dt);
+    if (v.heat > 0) { // red-hot after an impact, cooling down over ~4 seconds
+      v.heat = Math.max(0, v.heat - dt / 4);
+      const m = v.model.mesh.material;
+      if (m.emissive) m.emissive.setRGB(1, 0.3, 0.05).multiplyScalar(v.heat * 0.9);
+    }
+    const glow = v.group.userData.glow;
+    if (glow && v.flare > 0) { // a star that swallowed something flares up and pulses for a few seconds
+      v.flare = Math.max(0, v.flare - dt / 7);
+      glow.scale.setScalar(7 * (1 + 2.5 * v.flare * (0.8 + 0.2 * Math.sin(clock.elapsedTime * 9))));
+    } else if (glow && glow.scale.x !== 7) glow.scale.setScalar(7);
     const tail = v.group.userData.tail;
     if (tail && star) { // comet tails always point away from the star
       _dir.subVectors(v.group.position, star.group.position).normalize();
@@ -241,6 +297,7 @@ function animate() {
     }
   }
   fly(dt);
+  fx.update(dt);
   if (following && visuals.has(selected)) {
     const p = visuals.get(selected).group.position;
     followOffset.subVectors(camera.position, controls.target);
@@ -248,8 +305,10 @@ function animate() {
   }
   controls.update();
   sky.update(camera, clock.elapsedTime);
+  fx.shakeCamera(true);
   renderer.render(scene, camera);
   labelRenderer.render(scene, camera);
+  fx.shakeCamera(false);
 }
 animate();
 
@@ -310,22 +369,37 @@ function updateInspector() {
 
 const fmt = (x) => (Math.abs(x) >= 1e5 || (Math.abs(x) < 0.01 && x !== 0) ? x.toExponential(2) : +x.toPrecision(4)).toLocaleString();
 
+// ------------------------------------------------------------------ service problems banner
+const issues = new Map();
+function setIssue(key, text) {
+  if (text) issues.set(key, text); else issues.delete(key);
+  $("banner").innerHTML = [...issues.values()].map((t) => `<div>⚠️ ${escapeHtml(t)}</div>`).join("");
+  $("banner").classList.toggle("hidden", issues.size === 0);
+}
+function physicsStatus(msg) {
+  if (msg.ok) { setIssue("simulation", null); toast(`✅ Physics service is back (it was down for ${(msg.down_ms / 1000).toFixed(1)} s)`); }
+  else setIssue("simulation", "Physics service unavailable: the simulation is frozen until it comes back. Saved scenarios still work.");
+}
+
 // ------------------------------------------------------------------ WebSocket session
 
 function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const ws = new WebSocket(`${proto}://${location.host}/api/stream?token=${encodeURIComponent(auth.token)}`);
   state.ws = ws;
-  ws.onopen = () => { $("conn").textContent = "live"; $("conn").classList.add("ok"); };
+  ws.onopen = () => { $("conn").textContent = "live"; $("conn").classList.add("ok");
+    if (issues.has("realtime")) { toast("✅ Live connection restored"); setIssue("realtime", null); } };
   ws.onclose = () => {
     $("conn").textContent = "offline"; $("conn").classList.remove("ok");
+    if (auth.token && state.ws === ws) setIssue("realtime", "Live simulation connection lost (realtime service unreachable): reconnecting every 2 s…");
     if (auth.token && state.ws === ws) setTimeout(connect, 2000);
   };
   ws.onmessage = (m) => {
     const msg = JSON.parse(m.data);
     if (msg.type === "hello") { send({ type: "speed", daysPerSecond: speedValue() }); send({ type: "load", preset: state.preset }); send({ type: "play" }); }
     else if (msg.type === "frame") applyFrame(msg);
-    else if (msg.type === "event" && msg.event.type === "collision") toast(`💥 ${msg.event.survivor} absorbed ${msg.event.absorbed} (${formatTime(msg.event.sim_day)})`);
+    else if (msg.type === "event" && msg.event.type === "launched") toast(`☄️ ${msg.event.name} launched at ${msg.event.target}: impact in ${msg.event.impact_in_days} days`);
+    else if (msg.type === "status") physicsStatus(msg);
     else if (msg.type === "error") toast(`⚠️ ${msg.error}`);
   };
 }
@@ -350,7 +424,11 @@ $("sky-milkyway").addEventListener("change", (e) => sky.set("milkyWay", e.target
 $("sky-constellations").addEventListener("change", (e) => sky.set("constellations", e.target.checked));
 $("sky-starnames").addEventListener("change", (e) => sky.set("starNames", e.target.checked));
 $("btn-reset-view").onclick = resetView;
-$("collisions").addEventListener("change", (e) => send({ type: "collisions", enabled: e.target.checked }));
+$("collision-mode").addEventListener("change", (e) => send({ type: "collisions", mode: e.target.value }));
+$("btn-launch").onclick = () => {
+  if (!selected) return;
+  send({ type: "launch", target: selected, travelDays: Number($("launch-days").value), radiusKm: Number($("launch-size").value) });
+};
 $("btn-play").onclick = () => send({ type: state.running ? "pause" : "play" });
 $("btn-load").onclick = () => { state.preset = $("preset").value; send({ type: "load", preset: state.preset }); clearTrails(); };
 $("btn-reset").onclick = () => { send({ type: "load", preset: state.preset }); clearTrails(); };
@@ -409,7 +487,9 @@ async function refreshScenarios() {
       }
       $("scenario-list").appendChild(li);
     }
-  } catch (e) { toast(e.message); }
+  } catch (e) {
+    $("scenario-list").innerHTML = `<li class="muted">Scenarios unavailable right now (${escapeHtml(e.message)}). The simulation keeps running.</li>`;
+  }
 }
 const escapeHtml = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -440,6 +520,63 @@ $("btn-admin").onclick = showAdmin;
 $("btn-admin-refresh").onclick = showAdmin;
 $("btn-admin-close").onclick = () => $("admin").classList.add("hidden");
 
+// ------------------------------------------------------------------ outage demo (admin)
+const SERVICE_INFO = {
+  simulation: "Physics engine. Down: the planets freeze and a warning appears; everything else keeps working. Break just 1 of 2 copies and nobody notices, because the realtime service retries on the healthy copy.",
+  realtime: "Live WebSocket stream. Down: the live view disconnects and keeps trying to reconnect. Logging in and saved scenarios still work.",
+  scenarios: "Saved systems (PostgreSQL). Down: saving and loading fail, but the simulation keeps running.",
+  stats: "Usage statistics (reads from Kafka). Down: only the admin stats disappear. When it comes back it catches up on every event it missed, because Kafka kept them.",
+  gateway: "The single entry point. It can't be broken from here (it runs this page). Try docker compose stop gateway to see everything go offline.",
+};
+let chaosTimer = null, chaosPrev = {};
+function chaosLog(text) {
+  const li = document.createElement("li");
+  li.textContent = `${new Date().toLocaleTimeString()} · ${text}`;
+  $("chaos-log").prepend(li);
+}
+async function refreshChaos() {
+  let data;
+  try { data = await api("GET", "/api/admin/chaos"); } catch (e) { $("chaos-services").innerHTML = `<p class="muted">${escapeHtml(e.message)}</p>`; return; }
+  $("chaos-services").innerHTML = Object.entries(data).map(([svc, reps]) => {
+    const down = reps.filter((r) => !r.healthy).length, slow = reps.filter((r) => r.mode === "slow").length;
+    const cls = down === reps.length ? "down" : down ? "partial" : slow ? "slow" : "";
+    const label = down === reps.length ? "DOWN" : down ? `${down} of ${reps.length} copies down` : slow ? "slow" : "healthy";
+    const ms = reps.filter((r) => r.healthy && r.ms != null).map((r) => r.ms);
+    const buttons = svc === "gateway" ? "" : `<div class="row">
+        <button data-svc="${svc}" data-mode="down" class="danger">Break</button>
+        ${reps.length > 1 ? `<button data-svc="${svc}" data-mode="down" data-scope="one" class="danger">Break 1 of ${reps.length}</button>` : ""}
+        <button data-svc="${svc}" data-mode="slow" class="secondary">Slow</button>
+        <button data-svc="${svc}" data-mode="normal">Restore</button></div>`;
+    // incident log: note when a service goes down / comes back
+    const prev = chaosPrev[svc];
+    if (prev && prev.label !== label) {
+      if (label === "healthy") chaosLog(`${svc} recovered after ${((Date.now() - prev.since) / 1000).toFixed(1)} s`);
+      else chaosLog(`${svc}: ${label}`);
+    }
+    if (!prev || prev.label !== label) chaosPrev[svc] = { label, since: Date.now() };
+    return `<div class="svc"><div class="svc-head"><span class="dot ${cls}"></span><strong>${svc}</strong>
+        <span class="pill ${down ? "down" : slow ? "slow" : "ok"}">${label}</span></div>
+      <p class="muted">${reps.length} cop${reps.length > 1 ? "ies" : "y"}${ms.length ? ` · ${Math.max(...ms)} ms` : ""} · ${SERVICE_INFO[svc]}</p>${buttons}</div>`;
+  }).join("");
+}
+$("chaos-services").addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-svc]");
+  if (!b) return;
+  try {
+    const r = await api("POST", "/api/admin/chaos", { service: b.dataset.svc, mode: b.dataset.mode, scope: b.dataset.scope || "all" });
+    chaosLog(`you set ${r.service} to "${r.mode}" on ${r.affected} of ${r.replicas} cop${r.replicas > 1 ? "ies" : "y"}`);
+  } catch (err) { toast(err.message); }
+  refreshChaos();
+});
+function toggleChaos(open) {
+  $("chaos-panel").classList.toggle("hidden", !open);
+  document.body.classList.toggle("chaos-open", open);
+  clearInterval(chaosTimer);
+  if (open) { refreshChaos(); chaosTimer = setInterval(refreshChaos, 2000); }
+}
+$("btn-chaos").onclick = () => toggleChaos($("chaos-panel").classList.contains("hidden"));
+$("btn-chaos-close").onclick = () => toggleChaos(false);
+
 // ------------------------------------------------------------------ login flow
 async function doAuth(path) {
   $("login-error").textContent = "";
@@ -459,6 +596,7 @@ function logout() {
   const ws = state.ws; state.ws = null; if (ws) ws.close();
   for (const name of [...visuals.keys()]) removeVisual(name);
   ["topbar", "controls", "inspector", "hint"].forEach((id) => $(id).classList.add("hidden"));
+  toggleChaos(false);
   $("login").classList.remove("hidden");
 }
 
@@ -473,6 +611,7 @@ async function start() {
   ["topbar", "controls", "hint"].forEach((id) => $(id).classList.remove("hidden"));
   $("who").textContent = `${auth.username}${auth.role === "admin" ? " (admin)" : ""}`;
   $("btn-admin").classList.toggle("hidden", auth.role !== "admin");
+  $("btn-chaos").classList.toggle("hidden", auth.role !== "admin");
   $("speed-label").textContent = `${speedValue()} days/s`;
   refreshScenarios();
   connect();

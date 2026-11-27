@@ -42,7 +42,7 @@ const BY_TYPE = {
 function hash(s) { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) | 0; return Math.abs(h); }
 
 let glowTexture = null;
-function getGlowTexture() {
+export function getGlowTexture() {
   if (glowTexture) return glowTexture;
   const c = document.createElement("canvas"); c.width = c.height = 256;
   const g = c.getContext("2d");
@@ -92,11 +92,48 @@ function ringGeometry(inner, outer) {
   return geo;
 }
 
+// Belt asteroids: one shared lumpy rock shape + material, so 150 of them stay cheap to draw
+let beltGeometry = null, beltMaterial = null;
+function beltModel(body) {
+  if (!beltGeometry) {
+    beltGeometry = new THREE.IcosahedronGeometry(1, 1);
+    const p = beltGeometry.attributes.position, v = new THREE.Vector3();
+    for (let i = 0; i < p.count; i++) { v.fromBufferAttribute(p, i).multiplyScalar(0.75 + Math.random() * 0.5); p.setXYZ(i, v.x, v.y, v.z); }
+    beltGeometry.computeVertexNormals();
+    beltMaterial = new THREE.MeshStandardMaterial({ color: 0x9a9088, roughness: 1, flatShading: true });
+    loadTexture("2k_ceres_fictional.jpg", (t) => { beltMaterial.map = t; beltMaterial.color.set(0xcfc6bb); beltMaterial.needsUpdate = true; });
+  }
+  const root = new THREE.Group(), tiltGroup = new THREE.Group();
+  const mesh = new THREE.Mesh(beltGeometry, beltMaterial);
+  mesh.userData.name = body.name;
+  mesh.rotation.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
+  tiltGroup.add(mesh); root.add(tiltGroup);
+  // a faint dot that stays visible from far away, so the belt reads as a band of rocks
+  root.add(beltDot());
+  const spin = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5);
+  return { root, mesh, tiltGroup, update(dt) { mesh.rotation.x += spin.x * dt; mesh.rotation.y += spin.y * dt; }, dispose() {} };
+}
+
+let dotGeometry = null, dotMaterial = null;
+function beltDot() {
+  if (!dotGeometry) {
+    dotGeometry = new THREE.BufferGeometry();
+    dotGeometry.setAttribute("position", new THREE.Float32BufferAttribute([0, 0, 0], 3));
+    dotMaterial = new THREE.PointsMaterial({ color: 0xb8ab98, size: 2.2, sizeAttenuation: false, transparent: true, opacity: 0.75, depthWrite: false });
+  }
+  const p = new THREE.Points(dotGeometry, dotMaterial);
+  p.raycast = () => {}; // clicks go to the rock itself
+  return p;
+}
+
+export const isBeltAsteroid = (body) => body.name.startsWith("Belt-");
+
 /**
  * Builds the 3D model for one body. Returns { root, mesh, tiltGroup, update(dt) }.
  * root: positioned in the scene; tiltGroup: scaled to the body's visual size; mesh: used for clicking.
  */
 export function buildBodyModel(body) {
+  if (body.type === "asteroid") return beltModel(body); // all asteroids are lumpy rocks
   const spec = CATALOG[body.name] || BY_TYPE[body.type] || BY_TYPE.planet;
   const root = new THREE.Group();
   const tiltGroup = new THREE.Group();
@@ -149,6 +186,7 @@ export function buildBodyModel(body) {
       transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
     glow.scale.setScalar(7);
     tiltGroup.add(glow);
+    root.userData.glow = glow;
     root.add(new THREE.PointLight(0xffffff, 3.2, 0, 0));
   }
   if (isHole) {
