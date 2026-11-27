@@ -144,6 +144,23 @@ frames = await liveRun((send) => { send({ type: "load", preset: "asteroid-impact
 const earthHit = frames.flatMap((f) => f.events).find((e) => e.type === "collision" && e.absorbed === "Impactor");
 check("asteroid-impact preset hits Earth", earthHit && earthHit.survivor === "Earth", JSON.stringify(earthHit || null));
 
+frames = await liveRun((send) => { send({ type: "load", preset: "asteroid-impact" }); send({ type: "speed", daysPerSecond: 120 }); send({ type: "play" }); }, 3500);
+const debrisFrame = frames.find((f) => f.bodies.some((b) => b.type === "debris"));
+check("asteroid impact throws debris off Earth", !!debrisFrame, debrisFrame ? `${debrisFrame.bodies.filter((b) => b.type === "debris").length} debris pieces` : "none");
+
+frames = await liveRun((send) => { send({ type: "load", preset: "small-black-hole" }); send({ type: "speed", daysPerSecond: 40 }); send({ type: "play" }); }, 4000);
+const shred = frames.flatMap((f) => f.events).find((e) => e.type === "tidal-disruption" && e.body === "Earth");
+const lastF = frames[frames.length - 1];
+check("small black hole spaghettifies Earth", !!shred && lastF.bodies.filter((b) => b.name.startsWith("Earth fragment")).length >= 10,
+  shred ? `torn apart ${shred.tidal_radius_au.toFixed(3)} AU from the hole` : "no disruption");
+
+frames = await liveRun((send) => { send({ type: "load", preset: "supermassive-black-hole" }); send({ type: "speed", daysPerSecond: 2 }); send({ type: "play" }); }, 3500);
+const swallowed = new Set(frames.flatMap((f) => f.events).filter((e) => e.horizon).map((e) => e.absorbed));
+check("supermassive black hole swallows planets whole", swallowed.has("Earth") && swallowed.has("Sun") &&
+  !frames.flatMap((f) => f.events).some((e) => e.type === "tidal-disruption"), [...swallowed].filter((n) => !n.startsWith("Belt")).join(", "));
+frames = await liveRun((send) => { send({ type: "load", preset: "supermassive-black-hole" }); }, 800);
+check("scenario sets its own slow-motion speed", frames.length && frames[frames.length - 1].daysPerSecond === 0.25);
+
 console.log("-- outage demo: services going down and coming back");
 const adminTok = (await api("POST", "/api/auth/login", { body: ADMIN })).data?.token;
 const chaos = (service, mode, scope = "all") => api("POST", "/api/admin/chaos", { token: adminTok, body: { service, mode, scope } });
@@ -192,7 +209,7 @@ const stats = await api("GET", "/api/admin/stats", { token: adminToken });
 check("admin stats available", stats.status === 200 && stats.data.total_requests > 10, JSON.stringify(stats.data).slice(0, 200));
 const step_ep = stats.data.endpoints?.find((e) => e.endpoint === "POST /api/simulate/step");
 check("per-endpoint latency recorded", step_ep && step_ep.count >= 2 && step_ep.p95_ms > 0);
-const ev = await api("GET", "/api/admin/events", { token: adminToken });
+const ev = await api("GET", "/api/admin/events?limit=500", { token: adminToken });
 check("simulation events recorded", ev.status === 200 && ev.data.events.some((e) => e.type === "body-added"));
 const health = await api("GET", "/api/admin/health", { token: adminToken });
 check("all services healthy", Object.values(health.data).every((s) => s.up), JSON.stringify(health.data));

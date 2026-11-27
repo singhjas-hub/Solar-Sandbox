@@ -36,9 +36,11 @@ Prometheus/Grafana monitoring and a load-testing tool to demonstrate scaling.
 | **Real physics** | N-body gravity (velocity Verlet integrator), real planet masses, distances and orbital tilts; Earth takes 365 days to orbit |
 | **Experiments** | Add planets, asteroids, comets, stars or black holes on circular, falling, escaping or backwards orbits; change mass or speed mid-run |
 | **Collisions & impacts** | Bodies that touch merge, conserving momentum. Collision checks are swept, so fast objects can't skip through each other between steps. Bodies can collide at the size you see them, at their real size, or not at all. Impacts show explosions in three sizes (flash, shockwaves, debris, a glowing cloud, camera shake), stars flare up when they swallow something, and planets glow red-hot. The notification gives impact speed and energy |
-| **Asteroid belt** | 150 asteroids plus Ceres, Vesta and Pallas between Mars and Jupiter. Small rocks are "test particles" (they feel gravity but don't pull), which keeps hundreds of bodies cheap to simulate |
+| **Asteroid belt** | 150 asteroids plus Ceres, Vesta and Pallas between Mars and Jupiter. Small rocks are "test particles" (they feel gravity but don't pull), which keeps hundreds of bodies cheap to simulate. Rocks knocked off their orbits (by a rogue planet, a black hole...) turn orange and leave trails |
+| **Impact debris** | An asteroid hitting a planet throws real debris particles off the surface: slow pieces fall back, fast ones escape into their own orbits |
+| **Black holes** | A *small* black hole tears anything that comes too close into a stream of fragments (spaghettification): you see the body stretch, break up, and the stream wrap around the hole while some of it falls in. A *supermassive* one has an event horizon so large that its tides are gentle there, so planets and even the Sun cross it whole, dimming and reddening as they fall in. Adaptive time steps keep the fast orbits near a black hole accurate |
 | **Launch asteroids** | Click any body and press **Launch asteroid**: the physics service works out the launch point by running time backwards, so the rock really hits after the number of days you pick |
-| **Presets** | Real solar system with asteroid belt, asteroid on a collision course with Earth, rogue planet fly-by (10x Jupiter), rogue brown dwarf, Jupiter turned into a star (80x), binary suns |
+| **Presets** | Real solar system with asteroid belt, asteroid on a collision course with Earth, rogue planet fly-by (10x Jupiter), rogue brown dwarf, Jupiter turned into a star (80x), binary suns, a small black hole that spaghettifies Earth, a supermassive black hole that swallows the solar system (plays in slow motion) |
 | **Outage demo** | Admins can break any service (or one copy of it) and watch the app degrade gracefully and recover; see [Resilience demo](#resilience-demo-what-happens-when-a-service-goes-down) |
 | **Orbit read-outs** | The inspector shows each body's orbit size, eccentricity, year length and whether it's escaping; you get a notification when something is flung out or captured |
 | **Saved scenarios** | Save, share publicly, load and delete your own setups (PostgreSQL) |
@@ -167,15 +169,15 @@ Send the token as `Authorization: Bearer <token>`.
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | GET | `/api/presets` | user | List of preset scenarios |
-| GET | `/api/presets/{id}` | user | Bodies for a preset (`solar-system`, `asteroid-impact`, `rogue-planet`, `rogue-star`, `jupiter-star`, `binary-suns`) |
-| POST | `/api/simulate/step` | user | Advance bodies: `{"bodies":[...], "dt":1, "steps":365, "collisions":true, "include_energy":false}` → `{"bodies","events","elapsed_days","compute_ms","pod"}`. Max 200 bodies, 5000 steps. `422` on invalid input |
+| GET | `/api/presets/{id}` | user | Bodies for a preset (`solar-system`, `asteroid-impact`, `rogue-planet`, `rogue-star`, `jupiter-star`, `binary-suns`, `small-black-hole`, `supermassive-black-hole`), plus a suggested playback `speed` for some |
+| POST | `/api/simulate/step` | user | Advance bodies: `{"bodies":[...], "dt":1, "steps":365, "collisions":true, "effects":false, "include_energy":false}` → `{"bodies","events","elapsed_days","compute_ms","substeps","pod"}`. `effects` turns on impact debris and black-hole tidal disruption. Events: `collision` (with impact speed, energy, `horizon` for black holes, `debris`) and `tidal-disruption`. Max 500 bodies, 5000 steps. `422` on invalid input |
 
 A **body** looks like this:
 ```json
 {"name":"Earth","type":"planet","mass":3.003e-6,"radius":6371,"color":"#3d7bd9",
  "x":1.0,"y":0,"z":0,"vx":0,"vy":0.0172,"vz":0}
 ```
-`type` is one of `star`, `planet`, `moon`, `asteroid`, `comet`, `blackhole`.
+`type` is one of `star`, `planet`, `moon`, `asteroid`, `comet`, `blackhole`, `fragment`, `debris`. A black hole's `radius` is its event horizon (2.95 km per solar mass).
 
 ### Scenarios
 | Method | Path | Auth | Description |
@@ -251,8 +253,8 @@ per-endpoint statistics, the same data as the **Admin stats** window in the UI.
 
 | What | Command |
 |---|---|
-| Physics unit tests (17): orbit period, energy and momentum conservation, Kepler's third law, that each "what if" preset really disturbs the planets, aimed impacts, swept collisions (no tunnelling), the asteroid belt | `cd services/simulation && pytest -q` |
-| End-to-end test of the running system (48 checks): auth, access control, physics, scenarios, the WebSocket, live edits changing the physics, asteroid launches, every outage scenario, admin stats | `node tests/e2e.mjs http://localhost:8080` |
+| Physics unit tests (22): orbit period, energy, momentum and mass conservation, Kepler's third law, that each "what if" preset really disturbs the planets, aimed impacts, swept collisions (no tunnelling), the asteroid belt, impact debris, spaghettification, swallowing whole, adaptive time steps | `cd services/simulation && pytest -q` |
+| End-to-end test of the running system (52 checks): auth, access control, physics, scenarios, the WebSocket, live edits changing the physics, asteroid launches, debris, both black holes, every outage scenario, admin stats | `node tests/e2e.mjs http://localhost:8080` |
 | Load test: ramps concurrent users, records latency, saves CSV and chart | `python loadtest/loadtest.py --url http://localhost:8080 --levels 1,5,10,25,50 --duration 20` |
 | Locust (off-the-shelf alternative with a web UI) | `pip install locust && locust -f loadtest/locustfile.py --host http://localhost:8080` |
 | Live dashboards | `docker compose --profile monitoring up` → Grafana at http://localhost:3000 |
