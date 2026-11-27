@@ -35,8 +35,11 @@ Prometheus/Grafana monitoring and a load-testing tool to demonstrate scaling.
 | **Real night sky** | ~5,000 real stars with true colours, constellation and bright-star names, and the Milky Way |
 | **Real physics** | N-body gravity (velocity Verlet integrator), real planet masses, distances and orbital tilts; Earth takes 365 days to orbit |
 | **Experiments** | Add planets, asteroids, comets, stars or black holes on circular, falling, escaping or backwards orbits; change mass or speed mid-run |
-| **Collisions** | Bodies that touch merge (momentum is conserved) and a collision event is broadcast |
-| **Presets** | Real solar system, rogue planet fly-by (10x Jupiter), rogue brown dwarf, Jupiter turned into a star (80x), binary suns |
+| **Collisions & impacts** | Bodies that touch merge, conserving momentum. Collision checks are swept, so fast objects can't skip through each other between steps. Bodies can collide at the size you see them, at their real size, or not at all. Impacts show explosions in three sizes (flash, shockwaves, debris, a glowing cloud, camera shake), stars flare up when they swallow something, and planets glow red-hot. The notification gives impact speed and energy |
+| **Asteroid belt** | 150 asteroids plus Ceres, Vesta and Pallas between Mars and Jupiter. Small rocks are "test particles" (they feel gravity but don't pull), which keeps hundreds of bodies cheap to simulate |
+| **Launch asteroids** | Click any body and press **Launch asteroid**: the physics service works out the launch point by running time backwards, so the rock really hits after the number of days you pick |
+| **Presets** | Real solar system with asteroid belt, asteroid on a collision course with Earth, rogue planet fly-by (10x Jupiter), rogue brown dwarf, Jupiter turned into a star (80x), binary suns |
+| **Outage demo** | Admins can break any service (or one copy of it) and watch the app degrade gracefully and recover; see [Resilience demo](#resilience-demo-what-happens-when-a-service-goes-down) |
 | **Orbit read-outs** | The inspector shows each body's orbit size, eccentricity, year length and whether it's escaping; you get a notification when something is flung out or captured |
 | **Saved scenarios** | Save, share publicly, load and delete your own setups (PostgreSQL) |
 | **Accounts and access control** | Register/login with JWT; user and admin roles; per-user rate limiting; internal services reject anything that doesn't come through the gateway |
@@ -164,7 +167,7 @@ Send the token as `Authorization: Bearer <token>`.
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | GET | `/api/presets` | user | List of preset scenarios |
-| GET | `/api/presets/{id}` | user | Bodies for a preset (`solar-system`, `rogue-planet`, `rogue-star`, `jupiter-star`, `binary-suns`) |
+| GET | `/api/presets/{id}` | user | Bodies for a preset (`solar-system`, `asteroid-impact`, `rogue-planet`, `rogue-star`, `jupiter-star`, `binary-suns`) |
 | POST | `/api/simulate/step` | user | Advance bodies: `{"bodies":[...], "dt":1, "steps":365, "collisions":true, "include_energy":false}` → `{"bodies","events","elapsed_days","compute_ms","pod"}`. Max 200 bodies, 5000 steps. `422` on invalid input |
 
 A **body** looks like this:
@@ -195,7 +198,8 @@ Commands the client can send:
 {"type":"add","body":{...}}                   {"type":"remove","name":"Mars"}
 {"type":"update","name":"Jupiter","changes":{"mass":0.00954}}
 {"type":"update","name":"Earth","changes":{"velocityScale":1.2}}
-{"type":"collisions","enabled":false}
+{"type":"collisions","mode":"visible"}       {"type":"collisions","mode":"real"}   {"type":"collisions","mode":"off"}
+{"type":"launch","target":"Earth","travelDays":40,"radiusKm":60}
 ```
 The server also pushes `{"type":"event","event":{...}}` for collisions and changes, and `{"type":"error","error":"..."}`.
 
@@ -207,6 +211,8 @@ The server also pushes `{"type":"event","event":{...}}` for collisions and chang
 | GET | `/api/admin/events?limit=50` | Recent simulation events (collisions, bodies added/changed) |
 | GET | `/api/admin/sessions` | Live simulation sessions on a realtime pod |
 | GET | `/api/admin/health` | Up/down and response time of every service |
+| GET | `/api/admin/chaos` | Outage-demo status of every copy (replica) of every service |
+| POST | `/api/admin/chaos` | `{"service":"simulation","mode":"down"\|"slow"\|"normal","scope":"all"\|"one"}`: break, slow down or restore a service |
 
 Every service also exposes `GET /health` and `GET /metrics` (Prometheus format).
 
@@ -245,8 +251,8 @@ per-endpoint statistics, the same data as the **Admin stats** window in the UI.
 
 | What | Command |
 |---|---|
-| Physics unit tests (11): orbit period, energy and momentum conservation, collisions, Kepler's third law, and that each "what if" preset really disturbs the planets | `cd services/simulation && pytest -q` |
-| End-to-end test of the running system (33 checks: auth, access control, physics, scenarios, WebSocket, live edits changing the physics, admin stats) | `node tests/e2e.mjs http://localhost:8080` |
+| Physics unit tests (17): orbit period, energy and momentum conservation, Kepler's third law, that each "what if" preset really disturbs the planets, aimed impacts, swept collisions (no tunnelling), the asteroid belt | `cd services/simulation && pytest -q` |
+| End-to-end test of the running system (48 checks): auth, access control, physics, scenarios, the WebSocket, live edits changing the physics, asteroid launches, every outage scenario, admin stats | `node tests/e2e.mjs http://localhost:8080` |
 | Load test: ramps concurrent users, records latency, saves CSV and chart | `python loadtest/loadtest.py --url http://localhost:8080 --levels 1,5,10,25,50 --duration 20` |
 | Locust (off-the-shelf alternative with a web UI) | `pip install locust && locust -f loadtest/locustfile.py --host http://localhost:8080` |
 | Live dashboards | `docker compose --profile monitoring up` → Grafana at http://localhost:3000 |
@@ -255,6 +261,30 @@ per-endpoint statistics, the same data as the **Admin stats** window in the UI.
 different simulation pods answered, which shows load balancing across replicas. To show scaling, run it against EKS
 with `--levels 1,10,25,50,100,150` while `kubectl get hpa -w` shows pods being added, then compare with
 `kubectl scale deployment simulation --replicas=1` and the HPA removed.
+
+## Resilience demo: what happens when a service goes down
+
+Log in as an admin and click **Outage demo**. The panel shows every service and every copy of it, polls
+their health every 2 seconds, and keeps an incident log. **Break** makes a service answer every request with
+`503` as if it had crashed, **Slow** adds 800 ms to every request, and **Restore** brings it back.
+
+| Break... | What you'll see | Why |
+|---|---|---|
+| `simulation`, **1 of 2** copies | Nothing at all | The realtime service retries a failed physics request, and the retry lands on the healthy copy |
+| `simulation` (all) | Planets freeze and a banner says physics is unavailable. Saving and loading scenarios still work. On restore: "Physics service is back (it was down for N s)" | The realtime service notices the failure once and keeps the session alive |
+| `realtime` | The live view disconnects and the banner says it is reconnecting every 2 s. Login and scenarios still work | Live sessions are independent of the REST services |
+| `scenarios` | The saved-scenario list shows "unavailable" and saving fails. The simulation keeps running | |
+| `stats` | Only the admin stats disappear. On restore the numbers catch up, including the requests made during the outage | Usage events wait in Kafka until the stats service reads them again: nothing is lost |
+| **Slow** `simulation` | The animation gets choppy, but nothing breaks | The realtime service skips frames while one is still computing |
+
+Real failures for the presentation:
+```bash
+docker compose stop simulation        # then: docker compose start simulation
+docker compose stop kafka             # the app keeps working; usage stats pause until Kafka is back
+kubectl -n solar-sandbox delete pod -l app=simulation   # Kubernetes immediately starts replacements
+```
+On Kubernetes a broken copy also fails its liveness probe, so it gets restarted automatically after about
+30 seconds. That's self-healing you can show live with `kubectl -n solar-sandbox get pods -w`.
 
 ## Project structure
 

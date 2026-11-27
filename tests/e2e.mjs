@@ -36,8 +36,8 @@ console.log("-- simulation");
 const presets = await api("GET", "/api/presets", { token });
 check("list presets", presets.status === 200 && presets.data.presets.length >= 4);
 const solar = await api("GET", "/api/presets/solar-system", { token });
-check("load solar system preset", solar.data.bodies.length === 9);
-const step = await api("POST", "/api/simulate/step", { token, body: { bodies: solar.data.bodies, dt: 1, steps: 365, include_energy: true } });
+check("load solar system preset (planets + asteroid belt)", ["Sun", "Earth", "Neptune", "Ceres"].every((n) => solar.data.bodies.some((b) => b.name === n)) && solar.data.bodies.length > 100);
+const step = await api("POST", "/api/simulate/step", { token, body: { bodies: solar.data.bodies, dt: 0.5, steps: 730, include_energy: true } });
 const earth = step.data.bodies.find((b) => b.name === "Earth");
 check("step one year", step.status === 200 && Math.abs(Math.hypot(earth.x, earth.y) - 1) < 0.03);
 check("invalid body rejected (422)", (await api("POST", "/api/simulate/step", { token, body: { bodies: [{ name: "x", mass: -5, x: 0, y: 0 }] } })).status === 422);
@@ -127,6 +127,62 @@ frames = await liveRun((send) => { send({ type: "load", bodies: [
   send({ type: "speed", daysPerSecond: 20 }); send({ type: "play" }); }, 2500);
 last = frames[frames.length - 1];
 check("head-on collision merges the two bodies", last && last.bodies.length === 1 && Math.abs(last.bodies[0].mass - 2e-3) < 1e-9);
+
+// switching scenario while running must not mix the old scenario's positions into the new one
+frames = await liveRun((send) => { send({ type: "load", preset: "rogue-star" }); send({ type: "speed", daysPerSecond: 300 }); send({ type: "play" });
+  for (let i = 1; i <= 6; i++) setTimeout(() => send({ type: "load", preset: "solar-system" }), i * 230); }, 3200);
+const mercury = frames.slice(-10).map((f) => { const m = f.bodies.find((b) => b.name === "Mercury"), sun = f.bodies.find((b) => b.name === "Sun");
+  return m && sun ? Math.hypot(m.x - sun.x, m.y - sun.y) : NaN; });
+check("reloading scenarios mid-run keeps orbits intact", mercury.length && mercury.every((d) => Math.abs(d - 0.387) < 0.02), mercury.map((d) => d.toFixed(3)).join(","));
+
+frames = await liveRun((send) => { send({ type: "load", preset: "solar-system" }); send({ type: "speed", daysPerSecond: 40 }); send({ type: "play" });
+  setTimeout(() => send({ type: "launch", target: "Mars", travelDays: 30, radiusKm: 40 }), 500); }, 3500);
+const marsHit = frames.flatMap((f) => f.events).find((e) => e.type === "collision" && e.survivor === "Mars");
+check("launched asteroid hits its target", !!marsHit, marsHit ? `${marsHit.impact_speed_kms} km/s` : "no impact seen");
+
+frames = await liveRun((send) => { send({ type: "load", preset: "asteroid-impact" }); send({ type: "speed", daysPerSecond: 120 }); send({ type: "play" }); }, 3000);
+const earthHit = frames.flatMap((f) => f.events).find((e) => e.type === "collision" && e.absorbed === "Impactor");
+check("asteroid-impact preset hits Earth", earthHit && earthHit.survivor === "Earth", JSON.stringify(earthHit || null));
+
+console.log("-- outage demo: services going down and coming back");
+const adminTok = (await api("POST", "/api/auth/login", { body: ADMIN })).data?.token;
+const chaos = (service, mode, scope = "all") => api("POST", "/api/admin/chaos", { token: adminTok, body: { service, mode, scope } });
+check("normal user can't break services", (await api("POST", "/api/admin/chaos", { token, body: { service: "simulation", mode: "down" } })).status === 403);
+const st = await api("GET", "/api/admin/chaos", { token: adminTok });
+check("chaos status lists every service", st.status === 200 && ["simulation", "scenarios", "realtime", "stats"].every((s) => st.data[s] && st.data[s].length >= 1));
+
+await chaos("scenarios", "down");
+check("scenarios down -> saving fails with 503", (await api("GET", "/api/scenarios", { token })).status === 503);
+check("...but physics keeps working", (await api("GET", "/api/presets", { token })).status === 200);
+await chaos("scenarios", "normal");
+check("scenarios restored", (await api("GET", "/api/scenarios", { token })).status === 200);
+
+const statusMsgs = [];
+await new Promise((resolve) => {
+  const ws = new WebSocket(`${wsUrl}?token=${token}`);
+  ws.onmessage = (m) => {
+    const msg = JSON.parse(m.data);
+    if (msg.type === "hello") { ws.send(JSON.stringify({ type: "load", preset: "solar-system" })); ws.send(JSON.stringify({ type: "play" }));
+      setTimeout(() => chaos("simulation", "down"), 600); setTimeout(() => chaos("simulation", "normal"), 1800); }
+    if (msg.type === "status") statusMsgs.push(msg);
+  };
+  setTimeout(() => { ws.close(); resolve(); }, 3200);
+});
+check("simulation down -> browser told physics is unavailable", statusMsgs.some((m) => m.service === "simulation" && !m.ok));
+check("simulation restored -> browser told it's back", statusMsgs.some((m) => m.service === "simulation" && m.ok));
+
+await chaos("stats", "down");
+check("stats down -> admin stats unavailable", (await api("GET", "/api/admin/stats", { token: adminTok })).status === 503);
+check("...but users can still use the app", (await api("GET", "/api/presets", { token })).status === 200);
+await chaos("stats", "normal");
+
+await chaos("realtime", "down");
+const wsRefused = await new Promise((resolve) => { const ws = new WebSocket(`${wsUrl}?token=${token}`); ws.onopen = () => { ws.close(); resolve(false); }; ws.onerror = () => resolve(true); });
+check("realtime down -> live stream refused", wsRefused);
+check("...but saved scenarios still work", (await api("GET", "/api/scenarios", { token })).status === 200);
+await chaos("realtime", "normal");
+const wsBack = await new Promise((resolve) => { const ws = new WebSocket(`${wsUrl}?token=${token}`); ws.onopen = () => { ws.close(); resolve(true); }; ws.onerror = () => resolve(false); });
+check("realtime restored -> live stream works again", wsBack);
 
 console.log("-- admin usage statistics");
 const adminToken = (await api("POST", "/api/auth/login", { body: ADMIN })).data?.token;
