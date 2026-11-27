@@ -54,7 +54,9 @@ async def preset(request: Request):
     bodies = get_preset(request.path_params["name"])
     if bodies is None:
         return JSONResponse({"error": "unknown preset"}, status_code=404)
-    return JSONResponse({"id": request.path_params["name"], "bodies": bodies})
+    from .presets import SPEED
+    name = request.path_params["name"]
+    return JSONResponse({"id": name, "bodies": bodies, **({"speed": SPEED[name]} if name in SPEED else {})})
 
 
 async def step(request: Request):
@@ -66,13 +68,14 @@ async def step(request: Request):
         return JSONResponse({"error": "body must be JSON"}, status_code=400)
 
     t0 = time.perf_counter()
-    system = NBodySystem([b.model_dump() for b in req.bodies])
+    system = NBodySystem([b.model_dump() for b in req.bodies], effects=req.effects)
     events = system.step(req.dt, req.steps, collisions=req.collisions)
     out = {
         "bodies": system.to_bodies(),
         "events": events,
         "elapsed_days": req.dt * req.steps,
         "compute_ms": round((time.perf_counter() - t0) * 1000, 3),
+        "substeps": system.substeps_used,
         "pod": os.getenv("HOSTNAME", "local"),
     }
     if req.include_energy:

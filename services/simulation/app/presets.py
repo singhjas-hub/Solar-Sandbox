@@ -10,7 +10,9 @@ import copy
 import math
 import random
 
-from .physics import G, NBodySystem
+import numpy as np
+
+from .physics import G, NBodySystem, schwarzschild_radius_km
 
 SUN = {"name": "Sun", "type": "star", "mass": 1.0, "radius": 696340.0, "color": "#ffcc33"}
 
@@ -100,7 +102,7 @@ def jupiter_star():
     return to_barycentric(bodies)
 
 
-def aim_impactor(bodies, target, impactor, travel_days=60.0, speed=0.012, dt=0.25):
+def aim_impactor(bodies, target, impactor, travel_days=60.0, speed=0.012, dt=0.25, miss=0.0):
     """Return `impactor` with a start position/velocity that makes it hit `target` after `travel_days`.
 
     1. run the system forward to see where the target will be at impact time
@@ -124,7 +126,11 @@ def aim_impactor(bodies, target, impactor, travel_days=60.0, speed=0.012, dt=0.2
     direction /= math.sqrt((direction * direction).sum())
     imp = {**impactor, "x": 0.0, "y": 0.0, "z": 0.0, "vx": 0.0, "vy": 0.0, "vz": 0.0}
     state = forward.to_bodies() + [imp]
-    sp = forward.pos[t]
+    # start the backwards run just outside the target (not at its centre, where its gravity well would trap it).
+    # miss > 0 aims to pass that far (AU) from the target instead of hitting it
+    side = np.cross(direction, [0.0, 0.0, 1.0])
+    side /= max(1e-12, float(np.linalg.norm(side)))
+    sp = forward.pos[t] - direction * (0.002 if miss == 0 else 0.0) + side * miss
     sv = forward.vel[t] + speed * direction
     imp.update({"x": sp[0], "y": sp[1], "z": sp[2], "vx": sv[0], "vy": sv[1], "vz": sv[2]})
     back = NBodySystem(state)
@@ -138,6 +144,31 @@ def asteroid_impact():
     bodies = to_barycentric(_solar_system())
     impactor = {"name": "Impactor", "type": "asteroid", "mass": 3e-13, "radius": 100.0, "color": "#c9b8a0"}
     bodies.append(aim_impactor(bodies, "Earth", impactor, travel_days=120, speed=0.012))
+    return bodies
+
+
+def small_black_hole():
+    """A 5-solar-mass black hole (event horizon only 15 km across) dives past Earth.
+
+    Its tidal pull is far stronger on Earth's near side than its far side, so Earth is stretched
+    and torn into a stream of fragments (spaghettification); the rest of the solar system is
+    thrown into chaos by the extra 5 Suns of mass passing through.
+    """
+    bodies = to_barycentric(_solar_system())
+    hole = {"name": "Black hole", "type": "blackhole", "mass": 5.0, "radius": schwarzschild_radius_km(5.0), "color": "#000000"}
+    bodies.append(aim_impactor(bodies, "Earth", hole, travel_days=60, speed=0.05, miss=0.15))
+    return bodies
+
+
+def supermassive_black_hole():
+    """A 300-million-solar-mass black hole appears 70 AU away. Its event horizon is ~6 AU across
+    (bigger than Jupiter's orbit... in radius: 5.9 AU). Its tidal forces at the horizon are gentle,
+    so planets, asteroids and even the Sun fall in whole: they cross the horizon intact and vanish.
+    Everything is swallowed within about 2-3 days, so watch it at a slow speed."""
+    bodies = to_barycentric(_solar_system())
+    m = 3e8
+    bodies.append({"name": "Supermassive black hole", "type": "blackhole", "mass": m, "radius": schwarzschild_radius_km(m),
+                   "color": "#000000", "x": 0.0, "y": 70.0, "z": 0.0, "vx": 0.0, "vy": 0.0, "vz": 0.0})
     return bodies
 
 
@@ -180,11 +211,16 @@ PRESETS = {
     "rogue-star": ("A brown dwarf star tears through the solar system", rogue_star),
     "jupiter-star": ("What if Jupiter were 80x heavier (a tiny star)?", jupiter_star),
     "binary-suns": ("Two suns orbiting each other, Earth to Saturn around them", binary_suns),
+    "small-black-hole": ("A small black hole passes Earth: spaghettification!", small_black_hole),
+    "supermassive-black-hole": ("A supermassive black hole swallows the solar system whole", supermassive_black_hole),
 }
+
+# Suggested playback speed (simulated days per real second) for presets that need it
+SPEED = {"small-black-hole": 6, "supermassive-black-hole": 0.25, "asteroid-impact": 30}
 
 
 def list_presets():
-    return [{"id": k, "description": v[0]} for k, v in PRESETS.items()]
+    return [{"id": k, "description": v[0], **({"speed": SPEED[k]} if k in SPEED else {})} for k, v in PRESETS.items()]
 
 
 def get_preset(name):

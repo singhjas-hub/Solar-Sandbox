@@ -10,9 +10,9 @@ MAX_STEPS = 5000
 
 class Body(BaseModel):
     name: str = Field(min_length=1, max_length=40)
-    type: Literal["star", "planet", "moon", "asteroid", "comet", "blackhole"] = "planet"
-    mass: float = Field(gt=0, le=1e3, description="solar masses")
-    radius: float = Field(default=1000.0, gt=0, le=5e7, description="km")
+    type: Literal["star", "planet", "moon", "asteroid", "comet", "blackhole", "fragment", "debris"] = "planet"
+    mass: float = Field(gt=0, le=1e10, description="solar masses (supermassive black holes go up to billions)")
+    radius: float = Field(default=1000.0, gt=0, le=1e11, description="km")
     color: str = "#cccccc"
     x: float
     y: float

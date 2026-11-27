@@ -10,9 +10,9 @@ MAX_STEPS = 5000
 
 class Body(BaseModel):
     name: str = Field(min_length=1, max_length=40)
-    type: Literal["star", "planet", "moon", "asteroid", "comet", "blackhole"] = "planet"
-    mass: float = Field(gt=0, le=1e3, description="solar masses")
-    radius: float = Field(default=1000.0, gt=0, le=5e7, description="km")
+    type: Literal["star", "planet", "moon", "asteroid", "comet", "blackhole", "fragment", "debris"] = "planet"
+    mass: float = Field(gt=0, le=1e10, description="solar masses (supermassive black holes go up to billions)")
+    radius: float = Field(default=1000.0, gt=0, le=1e11, description="km")
     color: str = "#cccccc"
     x: float
     y: float
@@ -20,7 +20,7 @@ class Body(BaseModel):
     vx: float = 0.0
     vy: float = 0.0
     vz: float = 0.0
-    hit_radius: float | None = Field(default=None, gt=0, le=10, description="collision radius in AU (default: real radius)")
+    hit_radius: float | None = Field(default=None, gt=0, le=1000, description="collision radius in AU (default: real radius)")
 
 
 class StepRequest(BaseModel):
@@ -28,6 +28,7 @@ class StepRequest(BaseModel):
     dt: float = Field(default=1.0, gt=0, le=365.0, description="days per step")
     steps: int = Field(default=1, ge=1, le=MAX_STEPS)
     collisions: bool = True
+    effects: bool = Field(default=False, description="impact debris and black-hole tidal disruption")
     include_energy: bool = False
 
 
