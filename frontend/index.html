@@ -67,6 +67,16 @@
     </section>
 
     <section>
+      <h3>Sky &amp; view</h3>
+      <label class="check"><input id="sky-milkyway" type="checkbox" checked> Milky Way</label>
+      <label class="check"><input id="sky-constellations" type="checkbox" checked> Constellation names</label>
+      <label class="check"><input id="sky-starnames" type="checkbox" checked> Bright star names</label>
+      <button id="btn-reset-view" class="secondary">Reset view (R)</button>
+      <p class="keys muted"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> fly &nbsp; <kbd>Q</kbd>/<kbd>E</kbd> down/up<br>
+        <kbd>←</kbd><kbd>↑</kbd><kbd>↓</kbd><kbd>→</kbd> look around &nbsp; <kbd>Shift</kbd> faster</p>
+    </section>
+
+    <section>
       <h3>Add an object</h3>
       <div class="row">
         <label>Type
@@ -147,7 +157,8 @@
   </div>
 
   <div id="toasts"></div>
-  <p id="hint" class="hint hidden">Drag to rotate · scroll to zoom · right-drag to pan · click a body to inspect it</p>
+  <p id="hint" class="hint hidden">WASD to fly · Q/E down/up · arrows to look · Shift faster · drag to rotate · scroll to zoom · click a body to inspect it</p>
+  <p id="credits" class="credits">Textures: <a href="https://www.solarsystemscope.com/textures/" target="_blank" rel="noopener">Solar System Scope</a> (CC BY 4.0) · Star data: <a href="https://github.com/ofrohn/d3-celestial" target="_blank" rel="noopener">d3-celestial</a></p>
 
   <script type="module" src="app.js"></script>
 </body>

@@ -1,0 +1,175 @@
+// Realistic 3D models for the bodies: photo textures, axial tilt, spin, clouds, atmospheres,
+// Saturn's rings and a glowing Sun. Textures: Solar System Scope (CC BY 4.0), served from /textures.
+// If a texture is missing the body simply keeps its plain colour.
+import * as THREE from "three";
+
+const loader = new THREE.TextureLoader();
+const cache = new Map();
+function loadTexture(file, onLoad, color = true) {
+  if (!cache.has(file)) {
+    cache.set(file, new Promise((resolve) => {
+      loader.load(`textures/${file}`, (t) => {
+        t.colorSpace = color ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+        t.anisotropy = 8;
+        resolve(t);
+      }, undefined, () => resolve(null));
+    }));
+  }
+  cache.get(file).then((t) => t && onLoad(t));
+}
+
+// tilt = axial tilt (deg), day = rotation period in Earth days (negative = spins backwards)
+const CATALOG = {
+  Sun: { map: "2k_sun.jpg", tilt: 7.25, day: 25.4 },
+  Mercury: { map: "2k_mercury.jpg", tilt: 0.03, day: 58.6 },
+  Venus: { map: "2k_venus_atmosphere.jpg", tilt: 177.4, day: -243, atmosphere: 0xffe0a8 },
+  Earth: { map: "2k_earth_daymap.jpg", clouds: "2k_earth_clouds.jpg", tilt: 23.44, day: 1, atmosphere: 0x5ea8ff },
+  Mars: { map: "2k_mars.jpg", tilt: 25.19, day: 1.03, atmosphere: 0xff9a6a, atmosphereStrength: 0.5 },
+  Jupiter: { map: "2k_jupiter.jpg", tilt: 3.13, day: 0.41, atmosphere: 0xf4d4a8, atmosphereStrength: 0.5 },
+  Saturn: { map: "2k_saturn.jpg", ring: "2k_saturn_ring_alpha.png", tilt: 26.73, day: 0.44, atmosphere: 0xf3e3b0, atmosphereStrength: 0.4 },
+  Uranus: { map: "2k_uranus.jpg", tilt: 97.77, day: -0.72, atmosphere: 0xa6f0f5 },
+  Neptune: { map: "2k_neptune.jpg", tilt: 28.32, day: 0.67, atmosphere: 0x5d83ff },
+  Moon: { map: "2k_moon.jpg", tilt: 6.7, day: 27.3 },
+};
+const BY_TYPE = {
+  star: { map: "2k_sun.jpg", tint: true, tilt: 7, day: 25 },
+  moon: { map: "2k_moon.jpg", tilt: 0, day: 27 },
+  asteroid: { map: "2k_ceres_fictional.jpg", tilt: 4, day: 0.4 },
+  comet: { map: "2k_haumea_fictional.jpg", tilt: 10, day: 0.3 },
+  planet: { maps: ["2k_makemake_fictional.jpg", "2k_eris_fictional.jpg", "2k_haumea_fictional.jpg", "2k_ceres_fictional.jpg"], tint: true, tilt: 15, day: 0.8 },
+};
+
+function hash(s) { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) | 0; return Math.abs(h); }
+
+let glowTexture = null;
+function getGlowTexture() {
+  if (glowTexture) return glowTexture;
+  const c = document.createElement("canvas"); c.width = c.height = 256;
+  const g = c.getContext("2d");
+  const grad = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+  grad.addColorStop(0, "rgba(255,255,255,1)");
+  grad.addColorStop(0.15, "rgba(255,240,200,0.85)");
+  grad.addColorStop(0.4, "rgba(255,190,90,0.25)");
+  grad.addColorStop(1, "rgba(255,150,50,0)");
+  g.fillStyle = grad; g.fillRect(0, 0, 256, 256);
+  glowTexture = new THREE.CanvasTexture(c);
+  glowTexture.colorSpace = THREE.SRGBColorSpace;
+  return glowTexture;
+}
+
+// Soft glow around the edge of a planet (thicker towards the rim, like a real atmosphere)
+function atmosphereMaterial(color, strength = 0.9) {
+  return new THREE.ShaderMaterial({
+    uniforms: { glowColor: { value: new THREE.Color(color) }, strength: { value: strength } },
+    vertexShader: `#include <common>
+      #include <logdepthbuf_pars_vertex>
+      varying vec3 vNormal; varying vec3 vView;
+      void main() {
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        vNormal = normalize(normalMatrix * normal);
+        vView = normalize(-mv.xyz);
+        gl_Position = projectionMatrix * mv;
+        #include <logdepthbuf_vertex>
+      }`,
+    fragmentShader: `#include <logdepthbuf_pars_fragment>
+      uniform vec3 glowColor; uniform float strength; varying vec3 vNormal; varying vec3 vView;
+      void main() {
+        #include <logdepthbuf_fragment>
+        float rim = 1.0 - max(dot(normalize(vNormal), normalize(vView)), 0.0);
+        gl_FragColor = vec4(glowColor, pow(rim, 2.5) * strength);
+      }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.FrontSide,
+  });
+}
+
+function ringGeometry(inner, outer) {
+  const geo = new THREE.RingGeometry(inner, outer, 160, 1);
+  const pos = geo.attributes.position, uv = geo.attributes.uv, v = new THREE.Vector3();
+  for (let i = 0; i < pos.count; i++) { // map the ring texture radially (inner edge -> outer edge)
+    v.fromBufferAttribute(pos, i);
+    uv.setXY(i, (v.length() - inner) / (outer - inner), 0.5);
+  }
+  return geo;
+}
+
+/**
+ * Builds the 3D model for one body. Returns { root, mesh, tiltGroup, update(dt) }.
+ * root: positioned in the scene; tiltGroup: scaled to the body's visual size; mesh: used for clicking.
+ */
+export function buildBodyModel(body) {
+  const spec = CATALOG[body.name] || BY_TYPE[body.type] || BY_TYPE.planet;
+  const root = new THREE.Group();
+  const tiltGroup = new THREE.Group();
+  tiltGroup.rotation.z = THREE.MathUtils.degToRad(spec.tilt || 0);
+  root.add(tiltGroup);
+  const isStar = body.type === "star";
+  const isHole = body.type === "blackhole";
+
+  let material;
+  if (isHole) material = new THREE.MeshBasicMaterial({ color: 0x000000 });
+  else if (isStar) material = new THREE.MeshBasicMaterial({ color: new THREE.Color(body.color) });
+  else material = new THREE.MeshStandardMaterial({ color: new THREE.Color(body.color), roughness: 1, metalness: 0 });
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 64, 32), material);
+  mesh.userData.name = body.name;
+  tiltGroup.add(mesh);
+
+  const mapFile = spec.maps ? spec.maps[hash(body.name) % spec.maps.length] : spec.map;
+  if (mapFile && !isHole) {
+    loadTexture(mapFile, (t) => {
+      material.map = t;
+      // real planets show their true colours; invented bodies keep a hint of the colour you picked
+      material.color = spec.tint ? new THREE.Color(body.color).lerp(new THREE.Color(0xffffff), isStar ? 0.35 : 0.55) : new THREE.Color(0xffffff);
+      material.needsUpdate = true;
+    });
+  }
+
+  const spinners = [{ obj: mesh, rate: spec.day ? (2 * Math.PI / 24) / spec.day : 0 }];
+
+  if (spec.clouds) {
+    const cloudMat = new THREE.MeshStandardMaterial({ color: 0xffffff, transparent: true, opacity: 0.9, depthWrite: false, roughness: 1 });
+    const clouds = new THREE.Mesh(new THREE.SphereGeometry(1.012, 64, 32), cloudMat);
+    clouds.visible = false;
+    loadTexture(spec.clouds, (t) => { cloudMat.alphaMap = t; cloudMat.needsUpdate = true; clouds.visible = true; }, false);
+    tiltGroup.add(clouds);
+    spinners.push({ obj: clouds, rate: spinners[0].rate * 1.15 });
+  }
+  if (spec.atmosphere && !isStar) {
+    const atmo = new THREE.Mesh(new THREE.SphereGeometry(1.08, 48, 24), atmosphereMaterial(spec.atmosphere, spec.atmosphereStrength));
+    tiltGroup.add(atmo);
+  }
+  if (spec.ring) {
+    const ringMat = new THREE.MeshBasicMaterial({ color: 0xd8c9a0, transparent: true, opacity: 0.55, side: THREE.DoubleSide, depthWrite: false });
+    const ring = new THREE.Mesh(ringGeometry(1.24, 2.27), ringMat);
+    ring.rotation.x = -Math.PI / 2; // lie flat in the planet's equator
+    loadTexture(spec.ring, (t) => { ringMat.map = t; ringMat.color.set(0xffffff); ringMat.opacity = 0.95; ringMat.needsUpdate = true; });
+    tiltGroup.add(ring);
+  }
+  if (isStar) {
+    const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: getGlowTexture(), color: new THREE.Color(body.color).lerp(new THREE.Color(0xffffff), 0.4),
+      transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+    glow.scale.setScalar(7);
+    tiltGroup.add(glow);
+    root.add(new THREE.PointLight(0xffffff, 3.2, 0, 0));
+  }
+  if (isHole) {
+    const disk = new THREE.Mesh(new THREE.RingGeometry(1.5, 3.2, 96),
+      new THREE.MeshBasicMaterial({ color: 0xff8a3d, side: THREE.DoubleSide, transparent: true, opacity: 0.75, blending: THREE.AdditiveBlending, depthWrite: false }));
+    disk.rotation.x = Math.PI / 2.3;
+    tiltGroup.add(disk);
+  }
+  if (body.type === "comet") { // a faint tail; app.js points it away from the nearest star
+    const tail = new THREE.Mesh(new THREE.ConeGeometry(0.9, 12, 24, 1, true),
+      new THREE.MeshBasicMaterial({ color: 0xbfe8ff, transparent: true, opacity: 0.18, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
+    tail.geometry.translate(0, 6, 0);
+    root.add(tail);
+    root.userData.tail = tail;
+  }
+
+  return {
+    root, mesh, tiltGroup,
+    update(dt) { for (const s of spinners) s.obj.rotation.y += s.rate * dt; },
+    dispose() {
+      root.traverse((o) => { if (o.geometry) o.geometry.dispose(); if (o.material && !o.material.map) o.material.dispose(); });
+    },
+  };
+}

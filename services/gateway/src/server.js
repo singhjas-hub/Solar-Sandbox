@@ -17,6 +17,8 @@ const PORT = Number(process.env.PORT || 8080);
 const INTERNAL_TOKEN = process.env.INTERNAL_TOKEN || "";
 const RATE_LIMIT = Number(process.env.RATE_LIMIT_PER_MIN || 6000); // 0 = off
 const FRONTEND_DIR = process.env.FRONTEND_DIR || path.join(__dirname, "..", "..", "..", "frontend");
+// extra folder for large assets downloaded at build time (planet textures)
+const ASSETS_DIR = process.env.ASSETS_DIR || path.join(FRONTEND_DIR, "assets");
 const UPSTREAMS = {
   simulation: process.env.SIMULATION_URL || "http://localhost:8101",
   scenarios: process.env.SCENARIOS_URL || "http://localhost:8102",
@@ -154,15 +156,22 @@ function proxy(req, res, route, params, url) {
 
 // ------------------------------------------------------------------ static frontend
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml",
-  ".png": "image/png", ".json": "application/json", ".ico": "image/x-icon" };
+  ".png": "image/png", ".jpg": "image/jpeg", ".json": "application/json", ".ico": "image/x-icon" };
 function serveStatic(res, pathname) {
-  const file = path.normalize(path.join(FRONTEND_DIR, pathname === "/" ? "index.html" : pathname));
-  if (!file.startsWith(path.normalize(FRONTEND_DIR))) return send(res, 403, { error: "forbidden" });
-  fs.readFile(file, (err, data) => {
-    if (err) return send(res, 404, { error: "not found" });
-    res.writeHead(200, { "content-type": MIME[path.extname(file)] || "application/octet-stream" });
-    res.end(data);
-  });
+  const rel = pathname === "/" ? "index.html" : decodeURIComponent(pathname);
+  const candidates = [FRONTEND_DIR, ASSETS_DIR].map((dir) => [dir, path.normalize(path.join(dir, rel))]);
+  const tryNext = (i) => {
+    if (i >= candidates.length) return send(res, 404, { error: "not found" });
+    const [dir, file] = candidates[i];
+    if (!file.startsWith(path.normalize(dir))) return send(res, 403, { error: "forbidden" });
+    fs.readFile(file, (err, data) => {
+      if (err) return tryNext(i + 1);
+      res.writeHead(200, { "content-type": MIME[path.extname(file)] || "application/octet-stream",
+        "cache-control": rel.startsWith("textures/") ? "public, max-age=86400" : "no-cache" });
+      res.end(data);
+    });
+  };
+  tryNext(0);
 }
 
 // ------------------------------------------------------------------ server

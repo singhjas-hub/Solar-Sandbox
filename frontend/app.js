@@ -3,6 +3,8 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { CSS2DRenderer, CSS2DObject } from "three/addons/renderers/CSS2DRenderer.js";
+import { createSky } from "./sky.js";
+import { buildBodyModel } from "./bodies.js";
 
 const G = 2.959122082855911e-4;      // AU^3 / (Msun day^2), same as the physics service
 const EARTH_MASS = 3.003e-6;          // in solar masses
@@ -41,25 +43,14 @@ $("scene").appendChild(labelRenderer.domElement);
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.01, 1e6);
-camera.position.set(0, 45, 75);
+camera.position.set(0, 22, 85);
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.minDistance = 0.5;
-controls.maxDistance = 4000;
+controls.maxDistance = 6000;
 
-scene.add(new THREE.AmbientLight(0xffffff, 0.12));
-scene.add(makeStarfield());
-
-function makeStarfield() {
-  const n = 6000, pos = new Float32Array(n * 3);
-  for (let i = 0; i < n; i++) {
-    const v = new THREE.Vector3().randomDirection().multiplyScalar(5000 + Math.random() * 3000);
-    pos.set([v.x, v.y, v.z], i * 3);
-  }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-  return new THREE.Points(g, new THREE.PointsMaterial({ color: 0xffffff, size: 6, sizeAttenuation: true, transparent: true, opacity: 0.8 }));
-}
+scene.add(new THREE.AmbientLight(0xffffff, 0.07));
+const sky = createSky(scene);
 
 addEventListener("resize", () => {
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
@@ -83,30 +74,8 @@ let lastBodies = [];
 let frameTime = 0, frameInterval = 50;
 
 function makeVisual(b) {
-  const group = new THREE.Group();
-  let material;
-  if (b.type === "star") material = new THREE.MeshBasicMaterial({ color: b.color });
-  else if (b.type === "blackhole") material = new THREE.MeshBasicMaterial({ color: 0x000000 });
-  else material = new THREE.MeshStandardMaterial({ color: b.color, roughness: 0.9, metalness: 0 });
-  const mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 16), material);
-  mesh.userData.name = b.name;
-  group.add(mesh);
-  if (b.type === "star") {
-    group.add(new THREE.PointLight(b.color, 3, 0, 0));
-    const glow = new THREE.Mesh(new THREE.SphereGeometry(1.6, 24, 12),
-      new THREE.MeshBasicMaterial({ color: b.color, transparent: true, opacity: 0.15 }));
-    mesh.add(glow);
-  }
-  if (b.type === "blackhole") {
-    const disk = new THREE.Mesh(new THREE.RingGeometry(1.4, 2.6, 48),
-      new THREE.MeshBasicMaterial({ color: 0xff8a3d, side: THREE.DoubleSide, transparent: true, opacity: 0.7 }));
-    disk.rotation.x = Math.PI / 2.3; mesh.add(disk);
-  }
-  if (b.name === "Saturn") {
-    const ring = new THREE.Mesh(new THREE.RingGeometry(1.3, 2.2, 48),
-      new THREE.MeshBasicMaterial({ color: 0xcdbb8a, side: THREE.DoubleSide, transparent: true, opacity: 0.6 }));
-    ring.rotation.x = Math.PI / 2.4; mesh.add(ring);
-  }
+  const model = buildBodyModel(b);
+  const group = model.root;
   const div = document.createElement("div"); div.className = "label"; div.textContent = b.name;
   const label = new CSS2DObject(div);
   group.add(label);
@@ -114,10 +83,17 @@ function makeVisual(b) {
   const trailGeo = new THREE.BufferGeometry();
   trailGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(TRAIL_POINTS * 3), 3));
   trailGeo.setDrawRange(0, 0);
-  const trail = new THREE.Line(trailGeo, new THREE.LineBasicMaterial({ color: b.color, transparent: true, opacity: 0.45 }));
+  const trail = new THREE.Line(trailGeo, new THREE.LineBasicMaterial({ color: b.type === "star" ? "#ffcc66" : b.color, transparent: true, opacity: 0.4 }));
   trail.frustumCulled = false;
   scene.add(group, trail);
-  return { group, mesh, label, trail, count: 0, prev: toScene(b), curr: toScene(b), body: b };
+  return { group, model, mesh: model.mesh, label, trail, count: 0, prev: toScene(b), curr: toScene(b), body: b };
+}
+
+function resizeVisual(v) {
+  const r = visualRadius(v.body);
+  v.model.tiltGroup.scale.setScalar(r);
+  v.label.position.set(0, r * 1.35 + 0.15, 0);
+  if (v.group.userData.tail) v.group.userData.tail.scale.setScalar(r);
 }
 
 function removeVisual(name) {
@@ -126,6 +102,7 @@ function removeVisual(name) {
   scene.remove(v.group, v.trail);
   v.label.element.remove();
   v.trail.geometry.dispose();
+  v.model.dispose();
   visuals.delete(name);
   if (selected === name) selectBody(null);
 }
@@ -147,19 +124,35 @@ function applyFrame(msg) {
   for (const b of msg.bodies) {
     let v = visuals.get(b.name);
     if (!v) { v = makeVisual(b); visuals.set(b.name, v); }
-    if (msg.resetTrails) v.count = 0;
+    if (msg.resetTrails) { v.count = 0; v.wasBound = undefined; v.boundFrames = 0; }
     v.prev.copy(v.group.position.lengthSq() ? v.group.position : toScene(b));
     toScene(b, v.curr);
     v.body = b;
-    v.mesh.scale.setScalar(visualRadius(b));
-    if (v.mesh.material.color && b.type !== "blackhole") v.mesh.material.color.set(b.color);
+    resizeVisual(v);
     if (msg.running && $("trails").checked) pushTrail(v, v.curr);
   }
   lastBodies = msg.bodies;
+  checkEscapes(msg);
   state.t = msg.t; state.running = msg.running;
   $("sim-time").textContent = formatTime(msg.t);
   $("btn-play").textContent = msg.running ? "Pause" : "Play";
   if (selected) updateInspector();
+}
+
+// Tell the user when something gets flung out of (or captured into) orbit
+function checkEscapes(msg) {
+  if (!msg.running) return;
+  for (const v of visuals.values()) {
+    const b = v.body;
+    if (b.type === "star") continue;
+    const star = heaviestStar(b.name);
+    if (!star) continue;
+    const bound = orbitInfo(b, star).bound;
+    v.boundFrames = bound ? Math.max(1, (v.boundFrames || 0) + 1) : Math.min(-1, (v.boundFrames || 0) - 1);
+    if (v.wasBound === undefined && Math.abs(v.boundFrames) >= 5) v.wasBound = bound;
+    if (v.wasBound === true && v.boundFrames <= -10) { v.wasBound = false; toast(`🚀 ${b.name} has been flung out of orbit around ${star.name}!`); }
+    if (v.wasBound === false && v.boundFrames >= 10) { v.wasBound = true; toast(`🪐 ${b.name} was captured into orbit around ${star.name}`); }
+  }
 }
 
 function formatTime(days) {
@@ -167,22 +160,94 @@ function formatTime(days) {
   return y ? `Year ${y}, day ${d}` : `Day ${d}`;
 }
 
+// ------------------------------------------------------------------ keyboard flight (WASD + arrows)
+// W/S forward/back, A/D left/right, E/Q up/down, Shift = faster, arrow keys turn/look, R = reset view
+const keys = new Set();
+const FLIGHT_KEYS = new Set(["KeyW", "KeyA", "KeyS", "KeyD", "KeyQ", "KeyE", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);
+const typing = (e) => ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName);
+addEventListener("keydown", (e) => {
+  if (typing(e) || !auth.token) return;
+  if (FLIGHT_KEYS.has(e.code)) { keys.add(e.code); e.preventDefault(); following = false; $("btn-follow").textContent = "Follow"; }
+  if (e.code === "KeyR" && !e.ctrlKey && !e.metaKey) resetView();
+});
+addEventListener("keyup", (e) => keys.delete(e.code));
+addEventListener("blur", () => keys.clear());
+
+function resetView() {
+  following = false;
+  controls.target.set(0, 0, 0);
+  camera.position.set(0, 22, 85);
+}
+
+const _fwd = new THREE.Vector3(), _right = new THREE.Vector3(), _move = new THREE.Vector3(), _off = new THREE.Vector3();
+function fly(dt) {
+  if (!keys.size) return;
+  const has = (k) => keys.has(k);
+  // slow near planets, fast in empty space: speed scales with the distance to the nearest body
+  let nearest = Infinity;
+  for (const v of visuals.values()) nearest = Math.min(nearest, camera.position.distanceTo(v.group.position));
+  if (!Number.isFinite(nearest)) nearest = 50;
+  const speed = THREE.MathUtils.clamp(nearest * 0.6, 0.4, 2500) * (shiftHeld ? 4 : 1);
+  camera.getWorldDirection(_fwd);
+  _right.crossVectors(_fwd, camera.up).normalize();
+  _move.set(0, 0, 0)
+    .addScaledVector(_fwd, (has("KeyW") ? 1 : 0) - (has("KeyS") ? 1 : 0))
+    .addScaledVector(_right, (has("KeyD") ? 1 : 0) - (has("KeyA") ? 1 : 0))
+    .addScaledVector(camera.up, (has("KeyE") ? 1 : 0) - (has("KeyQ") ? 1 : 0));
+  if (_move.lengthSq() > 0) {
+    _move.normalize().multiplyScalar(speed * dt);
+    camera.position.add(_move);
+    controls.target.add(_move);
+  }
+  // arrow keys turn the view around the camera itself (like turning your head)
+  const yaw = (has("ArrowLeft") ? 1 : 0) - (has("ArrowRight") ? 1 : 0);
+  const pitch = (has("ArrowUp") ? 1 : 0) - (has("ArrowDown") ? 1 : 0);
+  if (yaw || pitch) {
+    _off.subVectors(controls.target, camera.position);
+    if (yaw) _off.applyAxisAngle(camera.up, yaw * dt * 1.3);
+    if (pitch) {
+      const axis = new THREE.Vector3().crossVectors(_off, camera.up).normalize();
+      const turned = _off.clone().applyAxisAngle(axis, pitch * dt * 1.0);
+      const a = turned.angleTo(camera.up);
+      if (a > 0.08 && a < Math.PI - 0.08) _off.copy(turned);
+    }
+    controls.target.copy(camera.position).add(_off);
+  }
+}
+let shiftHeld = false;
+addEventListener("keydown", (e) => { if (e.key === "Shift") shiftHeld = true; });
+addEventListener("keyup", (e) => { if (e.key === "Shift") shiftHeld = false; });
+
 // ------------------------------------------------------------------ render loop
 const followOffset = new THREE.Vector3();
+const clock = new THREE.Clock();
+const _up = new THREE.Vector3(0, 1, 0), _dir = new THREE.Vector3();
 function animate() {
   requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.1);
   const alpha = Math.min(1, (performance.now() - frameTime) / frameInterval);
+  const showLabels = $("labels").checked, showTrails = $("trails").checked;
+  let star = null;
+  for (const v of visuals.values()) if (v.body.type === "star" && (!star || v.body.mass > star.body.mass)) star = v;
   for (const v of visuals.values()) {
     v.group.position.lerpVectors(v.prev, v.curr, alpha);
-    v.label.visible = $("labels").checked;
-    v.trail.visible = $("trails").checked;
+    v.label.visible = showLabels;
+    v.trail.visible = showTrails;
+    v.model.update(dt);
+    const tail = v.group.userData.tail;
+    if (tail && star) { // comet tails always point away from the star
+      _dir.subVectors(v.group.position, star.group.position).normalize();
+      tail.quaternion.setFromUnitVectors(_up, _dir);
+    }
   }
+  fly(dt);
   if (following && visuals.has(selected)) {
     const p = visuals.get(selected).group.position;
     followOffset.subVectors(camera.position, controls.target);
     controls.target.copy(p); camera.position.copy(p).add(followOffset);
   }
   controls.update();
+  sky.update(camera, clock.elapsedTime);
   renderer.render(scene, camera);
   labelRenderer.render(scene, camera);
 }
@@ -211,6 +276,18 @@ function heaviestStar(exclude) {
   return lastBodies.filter((b) => b.name !== exclude).sort((a, b) => b.mass - a.mass)[0];
 }
 
+// Orbit of body b around body c: semi-major axis (AU), eccentricity, period (days), bound or escaping
+function orbitInfo(b, c) {
+  const r = [b.x - c.x, b.y - c.y, b.z - c.z], v = [b.vx - c.vx, b.vy - c.vy, b.vz - c.vz];
+  const rr = Math.hypot(...r), mu = G * (b.mass + c.mass);
+  const energy = (v[0] ** 2 + v[1] ** 2 + v[2] ** 2) / 2 - mu / rr;
+  const h = [r[1] * v[2] - r[2] * v[1], r[2] * v[0] - r[0] * v[2], r[0] * v[1] - r[1] * v[0]];
+  const e = Math.sqrt(Math.max(0, 1 + (2 * energy * (h[0] ** 2 + h[1] ** 2 + h[2] ** 2)) / mu ** 2));
+  if (energy >= 0) return { bound: false, e, distance: rr };
+  const a = -mu / (2 * energy);
+  return { bound: true, a, e, period: 2 * Math.PI * Math.sqrt(a ** 3 / mu), distance: rr };
+}
+
 function updateInspector() {
   const v = visuals.get(selected);
   if (!v) return selectBody(null);
@@ -218,8 +295,14 @@ function updateInspector() {
   const speed = Math.hypot(b.vx, b.vy, b.vz) * 1731.46; // AU/day -> km/s
   const rows = [["Type", b.type], ["Mass", `${fmt(b.mass / EARTH_MASS)} Earths`], ["Radius", `${fmt(b.radius)} km`], ["Speed", `${fmt(speed)} km/s`]];
   if (sun) {
-    const d = Math.hypot(b.x - sun.x, b.y - sun.y, b.z - sun.z);
-    rows.push([`From ${sun.name}`, `${fmt(d)} AU`]);
+    const o = orbitInfo(b, sun);
+    rows.push([`From ${sun.name}`, `${fmt(o.distance)} AU`]);
+    if (o.bound) {
+      rows.push(["Orbit size", `${fmt(o.a)} AU`], ["Eccentricity", `${fmt(o.e)} ${o.e < 0.1 ? "(round)" : o.e < 0.5 ? "(oval)" : "(very stretched)"}`],
+        ["Year length", o.period > 730 ? `${fmt(o.period / 365.25)} years` : `${fmt(o.period)} days`], ["Status", "Orbiting"]);
+    } else {
+      rows.push(["Status", `<span style="color:#ff8a65">Escaping ${escapeHtml(sun.name)}!</span>`]);
+    }
   }
   $("sel-name").textContent = b.name;
   $("sel-stats").innerHTML = rows.map(([k, val]) => `<dt>${k}</dt><dd>${val}</dd>`).join("");
@@ -261,8 +344,12 @@ $("speed").addEventListener("input", () => {
 });
 $("size").addEventListener("input", () => {
   $("size-label").textContent = `${$("size").value}x`;
-  for (const v of visuals.values()) v.mesh.scale.setScalar(visualRadius(v.body));
+  for (const v of visuals.values()) resizeVisual(v);
 });
+$("sky-milkyway").addEventListener("change", (e) => sky.set("milkyWay", e.target.checked));
+$("sky-constellations").addEventListener("change", (e) => sky.set("constellations", e.target.checked));
+$("sky-starnames").addEventListener("change", (e) => sky.set("starNames", e.target.checked));
+$("btn-reset-view").onclick = resetView;
 $("collisions").addEventListener("change", (e) => send({ type: "collisions", enabled: e.target.checked }));
 $("btn-play").onclick = () => send({ type: state.running ? "pause" : "play" });
 $("btn-load").onclick = () => { state.preset = $("preset").value; send({ type: "load", preset: state.preset }); clearTrails(); };

@@ -68,6 +68,8 @@ services:
       context: .
       dockerfile: services/gateway/Dockerfile
     ports: ["8080:8080"]
+    volumes:
+      - ./frontend:/app/public:ro   # live-reload frontend edits locally (just refresh the browser)
     environment:
       <<: *common-env
       JWT_SECRET: ${JWT_SECRET:-change-this-jwt-secret}
