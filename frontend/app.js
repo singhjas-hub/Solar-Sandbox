@@ -54,6 +54,9 @@ controls.zoomSpeed = 1.8;
 
 scene.add(new THREE.AmbientLight(0xffffff, 0.07));
 const sky = createSky(scene);
+// Fixed pool of star lights (assigned to the heaviest stars every frame). The number of lights in
+// a three.js scene must not change, or every material is recompiled: a big stutter mid-collision.
+const starLights = [0, 1, 2, 3].map(() => { const l = new THREE.PointLight(0xffffff, 0, 0, 0); scene.add(l); return l; });
 const fx = createFx(scene, camera);
 
 addEventListener("resize", () => {
@@ -87,25 +90,31 @@ let selected = null, following = false; // declared before the render loop start
 let lastBodies = [];
 let frameTime = 0, frameInterval = 50;
 
+const isPiece = (b) => b.type === "fragment" || b.type === "debris";
 function makeVisual(b) {
   const model = buildBodyModel(b);
   const group = model.root;
   const div = document.createElement("div"); div.className = "label"; div.textContent = b.name;
   const label = new CSS2DObject(div);
-  group.add(label);
+  if (!isPiece(b)) group.add(label); // debris and fragments never get name tags
 
+  // trails store a colour per point: the stretch after an orbit was disturbed is red
+  const trailLen = isPiece(b) ? 90 : TRAIL_POINTS;
   const trailGeo = new THREE.BufferGeometry();
-  trailGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(TRAIL_POINTS * 3), 3));
+  trailGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(trailLen * 3), 3));
+  trailGeo.setAttribute("color", new THREE.BufferAttribute(new Float32Array(trailLen * 3), 3));
   trailGeo.setDrawRange(0, 0);
-  const trail = new THREE.Line(trailGeo, new THREE.LineBasicMaterial({ color: b.type === "star" ? "#ffcc66" : b.color, transparent: true, opacity: 0.4 }));
+  const trail = new THREE.Line(trailGeo, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: isPiece(b) ? 0.55 : 0.45 }));
   trail.frustumCulled = false;
   scene.add(group, trail);
   const belt = isBeltAsteroid(b);
-  return { group, model, mesh: model.mesh, label, trail, belt, heat: 0, count: 0, prev: toScene(b), curr: toScene(b), body: b };
+  const normalColor = new THREE.Color(b.type === "star" ? "#ffcc66" : b.type === "debris" ? "#ff9a50" : b.color);
+  return { group, model, mesh: model.mesh, label, trail, trailLen, belt, heat: 0, count: 0, prev: toScene(b), curr: toScene(b), body: b,
+    normalColor, trailColor: normalColor.clone(), disturbed: false, framesSinceLoad: 0 };
 }
 
 function resizeVisual(v) {
-  const r = visualRadius(v.body) * (v.disturbed ? 1.8 : 1);
+  const r = visualRadius(v.body) * (v.belt && v.disturbed ? 1.8 : 1);
   v.model.tiltGroup.scale.setScalar(r);
   if (v.group.userData.photonRing) v.group.userData.photonRing.scale.setScalar(r * 1.5);
   v.label.position.set(0, r * 1.35 + 0.15, 0);
@@ -124,11 +133,12 @@ function removeVisual(name) {
 }
 
 function pushTrail(v, p) {
-  const arr = v.trail.geometry.attributes.position.array;
-  if (v.count < TRAIL_POINTS) { arr.set([p.x, p.y, p.z], v.count * 3); v.count++; }
-  else { arr.copyWithin(0, 3); arr.set([p.x, p.y, p.z], (TRAIL_POINTS - 1) * 3); }
+  const attr = v.trail.geometry.attributes, arr = attr.position.array, col = attr.color.array, c = v.trailColor, n = v.trailLen;
+  if (v.count < n) { arr.set([p.x, p.y, p.z], v.count * 3); col.set([c.r, c.g, c.b], v.count * 3); v.count++; }
+  else { arr.copyWithin(0, 3); col.copyWithin(0, 3); arr.set([p.x, p.y, p.z], (n - 1) * 3); col.set([c.r, c.g, c.b], (n - 1) * 3); }
   v.trail.geometry.setDrawRange(0, v.count);
-  v.trail.geometry.attributes.position.needsUpdate = true;
+  attr.position.needsUpdate = true;
+  attr.color.needsUpdate = true;
 }
 
 function applyFrame(msg) {
@@ -144,7 +154,8 @@ function applyFrame(msg) {
   for (const b of msg.bodies) {
     let v = visuals.get(b.name);
     if (!v) { v = makeVisual(b); visuals.set(b.name, v); }
-    if (msg.resetTrails) { v.count = 0; v.wasBound = undefined; v.boundFrames = 0; }
+    if (msg.resetTrails) { v.count = 0; v.wasBound = undefined; v.boundFrames = 0; v.baseline = undefined; v.framesSinceLoad = 0;
+      v.disturbed = false; v.trailColor.copy(v.normalColor); }
     v.prev.copy(v.group.position.lengthSq() ? v.group.position : toScene(b));
     toScene(b, v.curr);
     v.body = b;
@@ -153,7 +164,7 @@ function applyFrame(msg) {
   }
   lastBodies = msg.bodies;
   checkEscapes(msg);
-  markDisturbedAsteroids();
+  if (msg.running) updateOrbitHealth();
   // a scenario can choose its own playback speed (e.g. slow motion for the supermassive black hole)
   if (msg.daysPerSecond && Math.abs(msg.daysPerSecond - speedValue()) / msg.daysPerSecond > 0.08) {
     $("speed").value = ((Math.log10(msg.daysPerSecond) + 1) / 4.56) * 100;
@@ -165,24 +176,46 @@ function applyFrame(msg) {
   if (selected) updateInspector();
 }
 
-// Belt rocks knocked off their normal orbit (by a rogue planet, a black hole...) turn orange and
-// leave a trail, so you can see the asteroids being shoved out of the way
-const DISTURBED_COLOR = new THREE.Color(0xff8a3a);
-function markDisturbedAsteroids() {
+// Orbit health: each body remembers its normal orbit (size, shape, what it goes around). When
+// something knocks it off that orbit its trail turns red from that point on; once it settles back
+// the trail returns to its normal colour. Stars use their distance from the system's centre of mass.
+const RED = new THREE.Color(0xff2a2a);
+function updateOrbitHealth() {
   const anchors = lastBodies.filter((b) => b.type === "star" || b.type === "blackhole");
-  if (!anchors.length) return;
+  const massive = lastBodies.filter((b) => !isPiece(b) && b.mass > 1e-11);
+  const M = massive.reduce((s, b) => s + b.mass, 0);
+  const bary = M ? ["x", "y", "z"].map((k) => massive.reduce((s, b) => s + b.mass * b[k], 0) / M) : [0, 0, 0];
   for (const v of visuals.values()) {
-    if (!v.belt || v.disturbed) continue;
-    // measure the orbit around whatever pulls hardest on this rock (normally the Sun)
     const b = v.body;
-    const star = anchors.reduce((best, a) => (a.mass / ((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2) >
-      best.mass / ((best.x - b.x) ** 2 + (best.y - b.y) ** 2 + (best.z - b.z) ** 2) ? a : best));
-    const o = orbitInfo(v.body, star);
-    if (!o.bound || o.e > 0.22 || o.a < 1.7 || o.a > 4) {
+    if (isPiece(b) || b.type === "blackhole") continue;
+    v.framesSinceLoad++;
+    let disturbed, recovered;
+    if (b.type === "star") {
+      const d = Math.hypot(b.x - bary[0], b.y - bary[1], b.z - bary[2]);
+      if (!v.baseline) { if (v.framesSinceLoad >= 3) v.baseline = { d }; continue; }
+      disturbed = Math.abs(d - v.baseline.d) > 0.05;
+      recovered = Math.abs(d - v.baseline.d) < 0.025;
+    } else {
+      const others = anchors.filter((a) => a.name !== b.name);
+      if (!others.length) continue;
+      // what this body goes around: whatever pulls hardest on it
+      const anchor = others.reduce((best, a) => (a.mass / ((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2) >
+        best.mass / ((best.x - b.x) ** 2 + (best.y - b.y) ** 2 + (best.z - b.z) ** 2) ? a : best));
+      const o = orbitInfo(b, anchor);
+      if (!v.baseline) { if (v.framesSinceLoad >= 3 && o.bound) v.baseline = { a: o.a, e: o.e, anchor: anchor.name }; continue; }
+      const da = o.bound ? Math.abs(o.a - v.baseline.a) / v.baseline.a : Infinity, de = Math.abs(o.e - v.baseline.e);
+      disturbed = !o.bound || anchor.name !== v.baseline.anchor || da > 0.06 || de > 0.06;
+      recovered = o.bound && anchor.name === v.baseline.anchor && da < 0.03 && de < 0.03;
+    }
+    if (!v.disturbed && disturbed) {
       v.disturbed = true;
-      v.count = 0;
-      v.trail.material.color.copy(DISTURBED_COLOR);
-      v.trail.material.opacity = 0.7;
+      v.trailColor.copy(RED);
+      if (v.belt) v.count = 0; // belt rocks only show a trail while knocked off course
+      if (b.type === "planet" || b.type === "star") toast(`🔴 ${b.name}'s orbit has been disturbed: its trail is now red`, 5000);
+    } else if (v.disturbed && recovered) {
+      v.disturbed = false;
+      v.trailColor.copy(v.normalColor);
+      if (b.type === "planet" || b.type === "star") toast(`🟢 ${b.name} is back on its normal orbit`, 5000);
     }
   }
 }
@@ -274,6 +307,7 @@ function formatTime(days) {
 // bodies falling into a supermassive one instead dim and redden as they approach the horizon
 // (their light is stretched to longer wavelengths and they appear to slow down).
 const _toHole = new THREE.Vector3(), _yAxis = new THREE.Vector3(0, 1, 0), REDSHIFT = new THREE.Color(0.9, 0.18, 0.08);
+const _tint = new THREE.Color(), WHITE = new THREE.Color(1, 1, 1), _dirTmp = new THREE.Vector3();
 function tidalLook(v, holes) {
   let stretch = 1, dim = 1, dir = null;
   for (const h of holes) {
@@ -285,7 +319,7 @@ function tidalLook(v, holes) {
       const rtVisible = rt * Math.sqrt(Math.max(1, visibleHitAU(v.body) / real)); // same rule as the physics service
       const f = Math.min(1, rtVisible / d);
       const s = 1 + 3 * f ** 3;
-      if (s > stretch) { stretch = s; dir = _toHole.clone().normalize(); }
+      if (s > stretch) { stretch = s; dir = _dirTmp.copy(_toHole).normalize(); }
     } else if (rt <= horizon) {
       dim = Math.min(dim, THREE.MathUtils.clamp((d - horizon) / (1.5 * horizon), 0, 1));
     }
@@ -297,7 +331,7 @@ function tidalLook(v, holes) {
   if (!v.belt && m && m.color) {
     if (dim < 1) {
       if (!v.dimmed) { v.baseColor = m.color.clone(); v.dimmed = true; }
-      m.color.copy(v.baseColor).multiply(REDSHIFT.clone().lerp(new THREE.Color(1, 1, 1), dim)).multiplyScalar(0.25 + 0.75 * dim);
+      m.color.copy(v.baseColor).multiply(_tint.copy(REDSHIFT).lerp(WHITE, dim)).multiplyScalar(0.25 + 0.75 * dim);
     } else if (v.dimmed) { m.color.copy(v.baseColor); v.dimmed = false; }
   }
 }
@@ -360,6 +394,67 @@ let shiftHeld = false;
 addEventListener("keydown", (e) => { if (e.key === "Shift") shiftHeld = true; });
 addEventListener("keyup", (e) => { if (e.key === "Shift") shiftHeld = false; });
 
+// ------------------------------------------------------------------ gravitational lensing
+// When a black hole is on screen the scene is drawn into a texture first, then a full-screen shader
+// bends it around each hole: light passing close to the hole is deflected (by about rE^2 / r), so the
+// stars and the far side of the accretion disk appear wrapped around a black shadow with a bright
+// photon ring. Outside black-hole scenarios the scene is drawn directly (no extra cost).
+const lensTarget = new THREE.WebGLRenderTarget(1, 1, { samples: 4 });
+lensTarget.texture.colorSpace = THREE.SRGBColorSpace; // same colours as drawing straight to the screen
+const lensMaterial = new THREE.ShaderMaterial({
+  uniforms: { tDiffuse: { value: lensTarget.texture }, res: { value: new THREE.Vector2() },
+    holes: { value: [0, 1, 2, 3].map(() => new THREE.Vector4()) }, count: { value: 0 } },
+  vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+  fragmentShader: `uniform sampler2D tDiffuse; uniform vec2 res; uniform vec4 holes[4]; uniform int count; varying vec2 vUv;
+    void main() {
+      vec2 p = vUv * res;
+      float shadow = 0.0, ring = 0.0;
+      for (int i = 0; i < 4; i++) {
+        if (i >= count) break;
+        vec2 d = p - holes[i].xy;
+        float r = length(d), rs = holes[i].z, rE = rs * 1.7;
+        shadow = max(shadow, 1.0 - smoothstep(rs * 0.92, rs * 1.0, r));
+        p -= d / max(r, 1e-3) * (rE * rE / max(r, rs)) * smoothstep(rs * 0.8, rs * 1.05, r);
+        ring += exp(-pow((r - rs * 1.04) / (rs * 0.05 + 0.8), 2.0)) * holes[i].w;
+      }
+      vec3 col = texture2D(tDiffuse, clamp(p / res, 0.0, 1.0)).rgb;
+      col = mix(col, vec3(0.0), shadow) + vec3(1.0, 0.78, 0.5) * ring * 0.7;
+      gl_FragColor = vec4(col, 1.0);
+    }`,
+  depthTest: false, depthWrite: false,
+});
+const lensScene = new THREE.Scene();
+lensScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), lensMaterial));
+const lensCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const _ndc = new THREE.Vector3(), _camDir = new THREE.Vector3();
+function renderLensed(holes) {
+  if (!holes.length) return false;
+  const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+  if (lensTarget.width !== size.x || lensTarget.height !== size.y) lensTarget.setSize(size.x, size.y);
+  const focal = size.y / 2 / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  camera.getWorldDirection(_camDir);
+  let n = 0;
+  for (const h of holes) {
+    if (n >= 4) break;
+    const pos = h.group.position;
+    const depth = _ndc.copy(pos).sub(camera.position).dot(_camDir);
+    if (depth <= 0) continue; // behind the camera
+    _ndc.copy(pos).project(camera);
+    if (Math.abs(_ndc.x) > 1.6 || Math.abs(_ndc.y) > 1.6) continue;
+    const rPix = (visualRadius(h.body) / depth) * focal;
+    // the shadow of a black hole looks ~2.6x its horizon; keep a minimum so small holes still bend light
+    lensMaterial.uniforms.holes.value[n++].set((_ndc.x + 1) / 2 * size.x, (_ndc.y + 1) / 2 * size.y, Math.max(rPix * 1.15, 7), Math.min(1, rPix / 6));
+  }
+  if (!n) return false;
+  lensMaterial.uniforms.count.value = n;
+  lensMaterial.uniforms.res.value.copy(size);
+  renderer.setRenderTarget(lensTarget);
+  renderer.render(scene, camera);
+  renderer.setRenderTarget(null);
+  renderer.render(lensScene, lensCamera);
+  return true;
+}
+
 // ------------------------------------------------------------------ render loop
 const followOffset = new THREE.Vector3();
 const clock = new THREE.Clock();
@@ -370,7 +465,10 @@ function animate() {
   const alpha = Math.min(1, (performance.now() - frameTime) / frameInterval);
   const showLabels = $("labels").checked, showTrails = $("trails").checked;
   let star = null;
-  for (const v of visuals.values()) if (v.body.type === "star" && (!star || v.body.mass > star.body.mass)) star = v;
+  const stars = [];
+  for (const v of visuals.values()) if (v.body.type === "star") { stars.push(v); if (!star || v.body.mass > star.body.mass) star = v; }
+  stars.sort((a, b) => b.body.mass - a.body.mass);
+  starLights.forEach((l, i) => { const s = stars[i]; l.intensity = s ? 3.2 : 0; if (s) l.position.copy(s.group.position); });
   const holes = [];
   for (const v of visuals.values()) if (v.body.type === "blackhole" && v.body.mass > 1e-3) holes.push(v);
   for (const v of visuals.values()) {
@@ -381,7 +479,8 @@ function animate() {
     // asteroids only get a name tag when selected, so the belt doesn't bury the planets in labels
     v.label.visible = showLabels && (v.body.type !== "asteroid" || selected === v.body.name);
     v.trail.visible = showTrails && (!v.belt || v.disturbed);
-    v.model.update(dt);
+    v.model.update(dt, v.flare || 0);
+    if (v.flare > 0) v.flare = Math.max(0, v.flare - dt / 7);
     if (v.heat > 0) { // red-hot after an impact, cooling down over ~4 seconds
       v.heat = Math.max(0, v.heat - dt / 4);
       const m = v.model.mesh.material;
@@ -389,7 +488,6 @@ function animate() {
     }
     const glow = v.group.userData.glow;
     if (glow && v.flare > 0) { // a star that swallowed something flares up and pulses for a few seconds
-      v.flare = Math.max(0, v.flare - dt / 7);
       glow.scale.setScalar(7 * (1 + 2.5 * v.flare * (0.8 + 0.2 * Math.sin(clock.elapsedTime * 9))));
     } else if (glow && glow.scale.x !== 7) glow.scale.setScalar(7);
     const tail = v.group.userData.tail;
@@ -408,7 +506,7 @@ function animate() {
   controls.update();
   sky.update(camera, clock.elapsedTime);
   fx.shakeCamera(true);
-  renderer.render(scene, camera);
+  if (!renderLensed(holes)) renderer.render(scene, camera);
   labelRenderer.render(scene, camera);
   fx.shakeCamera(false);
 }
@@ -536,22 +634,22 @@ $("btn-load").onclick = () => { state.preset = $("preset").value; send({ type: "
 $("btn-reset").onclick = () => { send({ type: "load", preset: state.preset }); clearTrails(); };
 function clearTrails() { for (const v of visuals.values()) v.count = 0; }
 
-$("btn-add").onclick = () => {
-  const type = $("add-type").value;
-  const massEarths = Number($("add-mass").value), dist = Number($("add-dist").value);
-  const angle = (Number($("add-angle").value) * Math.PI) / 180, orbit = Number($("add-orbit").value);
+function addBody({ type, name, massEarths, dist, angleDeg = 0, orbit = 1 }) {
   if (!(massEarths > 0) || !(dist > 0)) return toast("Mass and distance must be positive numbers");
+  const angle = (angleDeg * Math.PI) / 180;
   const center = heaviestStar() || { x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, mass: 1 };
   const v = orbit * Math.sqrt((G * center.mass) / dist);
   const radius = { planet: 6000 * Math.cbrt(massEarths), asteroid: 500, comet: 300, star: 500000,
-    blackhole: Math.max(1, 2.953 * massEarths * EARTH_MASS) /* event horizon = 2.95 km per solar mass */ }[type];
-  const color = { planet: "#7fd3a8", asteroid: "#9b8f80", comet: "#bfe8ff", star: "#ffd27a", blackhole: "#000000" }[type];
+    blackhole: Math.max(1, 2.953 * massEarths * EARTH_MASS) /* event horizon = 2.95 km per solar mass */ }[type] || 6000;
+  const color = { planet: "#7fd3a8", asteroid: "#9b8f80", comet: "#bfe8ff", star: "#ffd27a", blackhole: "#000000" }[type] || "#7fd3a8";
   send({ type: "add", body: {
-    name: $("add-name").value.trim() || "New body", type, mass: massEarths * EARTH_MASS, radius, color,
+    name: name || "New body", type, mass: massEarths * EARTH_MASS, radius, color,
     x: center.x + dist * Math.cos(angle), y: center.y + dist * Math.sin(angle), z: center.z,
     vx: center.vx - v * Math.sin(angle), vy: center.vy + v * Math.cos(angle), vz: center.vz,
   } });
-};
+}
+$("btn-add").onclick = () => addBody({ type: $("add-type").value, name: $("add-name").value.trim(), massEarths: Number($("add-mass").value),
+  dist: Number($("add-dist").value), angleDeg: Number($("add-angle").value), orbit: Number($("add-orbit").value) });
 
 $("inspector").addEventListener("click", (e) => {
   const b = selected && visuals.get(selected)?.body;
@@ -680,6 +778,71 @@ function toggleChaos(open) {
 $("btn-chaos").onclick = () => toggleChaos($("chaos-panel").classList.contains("hidden"));
 $("btn-chaos-close").onclick = () => toggleChaos(false);
 
+// ------------------------------------------------------------------ AI agent
+// The agent service turns plain English into actions; the browser carries them out on its live session.
+const agentHistory = [];
+function agentState() {
+  const sun = heaviestStar();
+  const bodies = lastBodies.filter((b) => !isPiece(b) && !isBeltAsteroid(b)).map((b) => {
+    const o = sun && b !== sun ? orbitInfo(b, sun) : null;
+    return { name: b.name, type: b.type, mass_earths: +(b.mass / EARTH_MASS).toPrecision(4),
+      distance_au: sun ? +Math.hypot(b.x - sun.x, b.y - sun.y, b.z - sun.z).toFixed(3) : 0,
+      orbit: !o ? "-" : !o.bound ? "escaping" : o.e < 0.1 ? "round" : o.e < 0.5 ? "oval" : "very stretched" };
+  });
+  return { day: state.t, days_per_second: speedValue(), running: state.running, preset: state.preset, bodies,
+    belt_count: lastBodies.filter(isBeltAsteroid).length };
+}
+function findName(name) {
+  if (!name) return null;
+  const n = String(name).toLowerCase();
+  return (lastBodies.find((b) => b.name.toLowerCase() === n) || lastBodies.find((b) => b.name.toLowerCase().includes(n)) || {}).name || null;
+}
+const ORBITS = { circular: 1, falling: 0.7, escaping: 1.3, drop: 0, backwards: -1 };
+function applyAgentAction(a) {
+  const body = (n) => lastBodies.find((b) => b.name === findName(n));
+  switch (a.action) {
+    case "load_scenario": state.preset = a.preset; $("preset").value = a.preset; send({ type: "load", preset: a.preset }); clearTrails(); break;
+    case "change_mass": { const b = body(a.name); if (b) send({ type: "update", name: b.name, changes: { mass: b.mass * a.factor } }); break; }
+    case "change_velocity": { const b = body(a.name); if (b) send({ type: "update", name: b.name, changes: { velocityScale: a.factor || 1e-9 } }); break; }
+    case "remove_body": { const b = body(a.name); if (b) send({ type: "remove", name: b.name }); break; }
+    case "add_body": addBody({ type: a.type, name: a.name, massEarths: a.mass_earths, dist: a.distance_au, angleDeg: a.angle_deg || 0,
+      orbit: ORBITS[a.orbit] ?? 1 }); break;
+    case "launch_asteroid": { const b = body(a.target); if (b) send({ type: "launch", target: b.name, radiusKm: a.radius_km || 60, travelDays: a.travel_days || 40 }); break; }
+    case "set_speed": send({ type: "speed", daysPerSecond: a.days_per_second }); break;
+    case "play": send({ type: "play" }); break;
+    case "pause": send({ type: "pause" }); break;
+  }
+}
+function agentMessage(role, text, extra = "") {
+  const div = document.createElement("div");
+  div.className = `msg ${role}`;
+  div.textContent = text;
+  if (extra) { const s = document.createElement("span"); s.className = "acts"; s.textContent = extra; div.appendChild(s); }
+  $("agent-log").appendChild(div);
+  $("agent-log").scrollTop = $("agent-log").scrollHeight;
+}
+async function askAgent(message) {
+  if (!message.trim()) return;
+  agentMessage("user", message);
+  $("agent-input").value = "";
+  $("agent-suggestions").classList.add("hidden");
+  try {
+    const r = await api("POST", "/api/agent/chat", { message, state: agentState(), history: agentHistory.slice(-6) });
+    agentHistory.push({ role: "user", text: message }, { role: "assistant", text: r.reply });
+    const acts = r.actions.map((a) => a.action.replace(/_/g, " ") + (a.name || a.target || a.preset ? `: ${a.name || a.target || a.preset}` : "")).join(" · ");
+    agentMessage("ai", r.reply, acts ? `actions: ${acts}` : r.note || "");
+    $("agent-mode").textContent = r.mode === "bedrock" ? "Amazon Bedrock" : "offline mode";
+    $("agent-mode").className = `pill ${r.mode === "bedrock" ? "ok" : "slow"}`;
+    r.actions.forEach((a, i) => setTimeout(() => applyAgentAction(a), i * 150));
+  } catch (e) {
+    agentMessage("ai", `The AI agent is unavailable right now (${e.message}). Everything else keeps working.`);
+  }
+}
+$("btn-agent").onclick = () => { $("agent-panel").classList.toggle("hidden"); if (!$("agent-panel").classList.contains("hidden")) $("agent-input").focus(); };
+$("btn-agent-close").onclick = () => $("agent-panel").classList.add("hidden");
+$("agent-form").onsubmit = (e) => { e.preventDefault(); askAgent($("agent-input").value); };
+$("agent-suggestions").addEventListener("click", (e) => { if (e.target.classList.contains("chip")) askAgent(e.target.textContent); });
+
 // ------------------------------------------------------------------ login flow
 async function doAuth(path) {
   $("login-error").textContent = "";
@@ -700,6 +863,7 @@ function logout() {
   for (const name of [...visuals.keys()]) removeVisual(name);
   ["topbar", "controls", "inspector", "hint"].forEach((id) => $(id).classList.add("hidden"));
   toggleChaos(false);
+  $("agent-panel").classList.add("hidden");
   $("login").classList.remove("hidden");
 }
 

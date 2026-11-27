@@ -146,8 +146,9 @@ function pieceModel(body) {
   return { root, stretch, mesh, tiltGroup, update() {}, dispose() { glow.material.dispose(); } };
 }
 
-// Black hole: a perfectly black event horizon, a thin bright photon ring around it and a hot,
-// glowing accretion disk (white-blue near the hole, orange-red further out) that spins.
+// Black hole: a perfectly black event horizon, a thin bright photon ring, a hot turbulent accretion
+// disk (white-blue near the hole, orange-red further out, brighter on the side spinning towards you:
+// relativistic beaming) and faint jets along its axis. app.js adds gravitational lensing on top.
 function blackHoleModel(body) {
   const root = new THREE.Group(), stretch = new THREE.Group(), tiltGroup = new THREE.Group();
   stretch.add(tiltGroup); root.add(stretch);
@@ -155,7 +156,7 @@ function blackHoleModel(body) {
   mesh.userData.name = body.name;
   tiltGroup.add(mesh);
   const diskMat = new THREE.ShaderMaterial({
-    uniforms: { time: { value: 0 } },
+    uniforms: { time: { value: 0 }, boost: { value: 0 } },
     vertexShader: `#include <common>
       #include <logdepthbuf_pars_vertex>
       varying vec2 vPos;
@@ -163,32 +164,56 @@ function blackHoleModel(body) {
         #include <logdepthbuf_vertex>
       }`,
     fragmentShader: `#include <logdepthbuf_pars_fragment>
-      uniform float time; varying vec2 vPos;
+      uniform float time; uniform float boost; varying vec2 vPos;
+      float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+      float noise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y); }
       void main() {
         #include <logdepthbuf_fragment>
-        float r = length(vPos);                       // 1.6 (inner edge) .. 6 (outer edge)
-        float t = clamp((r - 1.6) / 4.4, 0.0, 1.0);
+        float r = length(vPos);                        // 1.25 (inner edge) .. 7 (outer edge)
+        float t = clamp((r - 1.25) / 5.75, 0.0, 1.0);
         float a = atan(vPos.y, vPos.x);
-        float swirl = 0.75 + 0.25 * sin(a * 3.0 - time * 2.5 / r + r * 2.0);
-        vec3 hot = vec3(0.85, 0.92, 1.0), warm = vec3(1.0, 0.62, 0.22), cool = vec3(0.6, 0.12, 0.05);
-        vec3 col = t < 0.35 ? mix(hot, warm, t / 0.35) : mix(warm, cool, (t - 0.35) / 0.65);
-        float alpha = smoothstep(0.0, 0.08, t) * (1.0 - smoothstep(0.75, 1.0, t)) * swirl;
-        gl_FragColor = vec4(col * 1.6, alpha);
+        float spin = a + time * 1.6 / (r * r) ;          // inner gas orbits much faster (Kepler)
+        float turb = noise(vec2(spin * 4.0, r * 3.0)) * 0.6 + noise(vec2(spin * 11.0, r * 9.0)) * 0.4;
+        float bands = 0.7 + 0.3 * sin(r * 14.0 + turb * 4.0);
+        float beaming = 1.0 + 0.75 * sin(a);            // gas moving towards you looks brighter
+        vec3 hot = vec3(0.9, 0.95, 1.0), warm = vec3(1.0, 0.6, 0.2), cool = vec3(0.55, 0.08, 0.03);
+        vec3 col = t < 0.3 ? mix(hot, warm, t / 0.3) : mix(warm, cool, (t - 0.3) / 0.7);
+        float alpha = smoothstep(0.0, 0.04, t) * (1.0 - smoothstep(0.6, 1.0, t)) * (0.35 + 0.65 * turb) * bands;
+        gl_FragColor = vec4(col * (1.4 + boost) * beaming, alpha);
       }`,
     transparent: true, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false,
   });
-  const disk = new THREE.Mesh(new THREE.RingGeometry(1.6, 6, 128, 4), diskMat);
-  disk.rotation.x = -Math.PI / 2 + 0.35;
+  const disk = new THREE.Mesh(new THREE.RingGeometry(1.25, 7, 160, 6), diskMat);
+  disk.rotation.x = -Math.PI / 2 + 0.3;
   tiltGroup.add(disk);
-  const ring = new THREE.Mesh(new THREE.RingGeometry(1.0, 1.08, 128),
-    new THREE.MeshBasicMaterial({ color: 0xffe2b0, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
+  // jets of gas shot out along the spin axis
+  const jetMat = new THREE.MeshBasicMaterial({ color: 0x8fb8ff, transparent: true, opacity: 0.18, blending: THREE.AdditiveBlending,
+    depthWrite: false, side: THREE.DoubleSide });
+  for (const dir of [1, -1]) {
+    const jet = new THREE.Mesh(new THREE.ConeGeometry(0.45, 14, 24, 1, true), jetMat);
+    jet.geometry.translate(0, -7, 0);
+    jet.rotation.x = disk.rotation.x + Math.PI / 2 + (dir < 0 ? Math.PI : 0);
+    tiltGroup.add(jet);
+  }
+  const ring = new THREE.Mesh(new THREE.RingGeometry(1.0, 1.06, 160),
+    new THREE.MeshBasicMaterial({ color: 0xffd9a0, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
   root.add(ring); // turned to face the camera every frame (app.js), like the light bent around the hole
   root.userData.photonRing = ring;
-  const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: getGlowTexture(), color: 0xff9a50, transparent: true, opacity: 0.35,
+  root.userData.blackHole = true;
+  const aura = new THREE.Sprite(new THREE.SpriteMaterial({ map: getGlowTexture(), color: 0xff5a20, transparent: true, opacity: 0.3,
     blending: THREE.AdditiveBlending, depthWrite: false }));
-  glow.scale.setScalar(9);
-  tiltGroup.add(glow);
-  return { root, stretch, mesh, tiltGroup, update(dt) { diskMat.uniforms.time.value += dt; },
+  aura.scale.setScalar(11);
+  tiltGroup.add(aura);
+  let t = 0;
+  return { root, stretch, mesh, tiltGroup,
+    update(dt, flare = 0) {
+      t += dt;
+      diskMat.uniforms.time.value = t;
+      diskMat.uniforms.boost.value = flare * 1.5;
+      jetMat.opacity = 0.12 + 0.1 * Math.sin(t * 7) * Math.sin(t * 3.1) + flare * 0.4;
+      aura.material.opacity = 0.22 + 0.08 * Math.sin(t * 1.3) + flare * 0.3;
+    },
     dispose() { root.traverse((o) => { if (o.geometry) o.geometry.dispose(); if (o.material) o.material.dispose(); }); } };
 }
 
@@ -257,7 +282,7 @@ export function buildBodyModel(body) {
     glow.scale.setScalar(7);
     tiltGroup.add(glow);
     root.userData.glow = glow;
-    root.add(new THREE.PointLight(0xffffff, 3.2, 0, 0));
+    root.userData.star = true; // lit by app.js's fixed pool of star lights
   }
   if (isHole) {
     const disk = new THREE.Mesh(new THREE.RingGeometry(1.5, 3.2, 96),

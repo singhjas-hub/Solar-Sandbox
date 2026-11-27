@@ -38,6 +38,7 @@
     <span id="sim-time">Day 0</span>
     <span id="conn" class="pill">offline</span>
     <span class="spacer"></span>
+    <button id="btn-agent" class="secondary">🤖 Ask AI</button>
     <button id="btn-chaos" class="secondary hidden">Outage demo</button>
     <button id="btn-admin" class="secondary hidden">Admin stats</button>
     <span id="who" class="muted"></span>
@@ -190,6 +191,22 @@
     <h3>Incident log</h3>
     <ul id="chaos-log" class="list small"></ul>
   </aside>
+
+  <!-- AI agent: plain-English experiments -->
+  <div id="agent-panel" class="hidden">
+    <div class="row between"><strong>🤖 Solar Sandbox AI</strong><span id="agent-mode" class="pill"></span><button id="btn-agent-close" class="link">Close</button></div>
+    <div id="agent-log"></div>
+    <div id="agent-suggestions">
+      <button class="chip">Make the Sun twice as heavy</button>
+      <button class="chip">Throw a 300 km asteroid at Mars</button>
+      <button class="chip">Show me a black hole</button>
+      <button class="chip">Which planet is closest to the Sun?</button>
+    </div>
+    <form id="agent-form" class="row">
+      <input id="agent-input" placeholder="Try: what if Jupiter were 50x heavier?" autocomplete="off" maxlength="500">
+      <button type="submit">Send</button>
+    </form>
+  </div>
 
   <div id="banner" class="banner hidden"></div>
   <div id="toasts"></div>

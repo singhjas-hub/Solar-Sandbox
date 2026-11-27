@@ -16,6 +16,14 @@ const TIERS = {
 export function createFx(scene, camera) {
   const effects = [];
   let shake = 0;
+  // A fixed pool of lights, reused by explosions. Adding or removing lights would force three.js
+  // to recompile every material in the scene, which causes big stutters during busy collisions.
+  const lights = [0, 1, 2].map(() => { const l = new THREE.PointLight(0xffffff, 0, 0, 1.2); scene.add(l); return { light: l, owner: null }; });
+  function grabLight(effect) {
+    const slot = lights.find((l) => !l.owner) || lights.reduce((a, b) => (a.owner.t / a.owner.T.life > b.owner.t / b.owner.T.life ? a : b));
+    slot.owner = effect;
+    return slot;
+  }
 
   function sprite(color, opacity = 1) {
     return new THREE.Sprite(new THREE.SpriteMaterial({ map: getGlowTexture(), color, transparent: true, opacity,
@@ -68,12 +76,15 @@ export function createFx(scene, camera) {
     const cloud = T.cloud ? sprite(dcol.clone().lerp(new THREE.Color(0xff5522), 0.4), 0) : null;
     if (cloud) group.add(cloud);
 
-    const light = new THREE.PointLight(col, T.light, size * 60, 1.2);
-    group.add(light);
-
     scene.add(group);
     shake = Math.max(shake, T.shake);
-    effects.push({ group, flash, rings, debris, dirs, speeds, streaks, cloud, light, size, T, follow, offset, t: 0 });
+    const effect = { group, flash, rings, debris, dirs, speeds, streaks, cloud, size, T, follow, offset, t: 0 };
+    if (tier !== "small") { // small hits don't need their own light
+      effect.slot = grabLight(effect);
+      effect.slot.light.color.copy(col);
+      effect.slot.light.distance = size * 60;
+    }
+    effects.push(effect);
   }
 
   function update(dt) {
@@ -82,6 +93,7 @@ export function createFx(scene, camera) {
       e.t += dt;
       const k = e.t / e.T.life;
       if (k >= 1) {
+        if (e.slot && e.slot.owner === e) { e.slot.light.intensity = 0; e.slot.owner = null; }
         scene.remove(e.group);
         e.group.traverse((o) => { if (o.geometry) o.geometry.dispose(); if (o.material) o.material.dispose(); });
         effects.splice(i, 1);
@@ -125,7 +137,10 @@ export function createFx(scene, camera) {
         e.cloud.scale.setScalar(s * e.T.flash * (0.8 + 2.2 * ease));
         e.cloud.material.opacity = 0.55 * Math.sin(Math.PI * Math.min(1, k * 1.1));
       }
-      e.light.intensity = e.T.light * Math.pow(1 - k, 3);
+      if (e.slot && e.slot.owner === e) {
+        e.slot.light.position.copy(e.group.position);
+        e.slot.light.intensity = e.T.light * Math.pow(1 - k, 3);
+      }
     }
     shake = Math.max(0, shake - dt * 0.25);
   }

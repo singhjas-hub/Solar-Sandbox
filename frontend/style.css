@@ -84,3 +84,17 @@ body.chaos-open #inspector { right: 354px; }
 .svc .row button { padding: 4px 6px; font-size: 12px; margin-top: 4px; }
 .pill.down { background: #4a1717; color: #ff9c9c; }
 .pill.slow { background: #47360f; color: #ffd27a; }
+
+#agent-panel { position: fixed; bottom: 34px; left: 50%; transform: translateX(-50%); width: min(560px, 92vw); z-index: 15;
+  background: rgba(8, 10, 20, .94); border: 1px solid #2a3050; border-radius: 12px; padding: 10px 12px; display: grid; gap: 8px; }
+#agent-panel .row.between { gap: 8px; }
+#agent-mode { font-size: 11px; }
+#agent-log { max-height: 240px; overflow-y: auto; display: grid; gap: 6px; font-size: 13px; }
+.msg { padding: 6px 10px; border-radius: 8px; max-width: 88%; line-height: 1.45; }
+.msg.user { justify-self: end; background: #2b3f7a; }
+.msg.ai { justify-self: start; background: #161b2e; border: 1px solid #252b45; }
+.msg .acts { display: block; margin-top: 4px; font-size: 11px; color: #8f97b5; }
+#agent-suggestions { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { background: #1a2036; border: 1px solid #2c3354; color: #c9cfe6; border-radius: 99px; padding: 4px 10px; font-size: 12px; }
+#agent-form input { flex: 1; }
+#agent-form button { flex: 0 0 auto; }
