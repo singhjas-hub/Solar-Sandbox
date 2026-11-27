@@ -51,7 +51,7 @@ async def presets(_: Request):
 
 
 async def preset(request: Request):
-    bodies = get_preset(request.path_params["name"])
+    bodies = get_preset(request.path_params["name"], request.query_params.get("variant"))
     if bodies is None:
         return JSONResponse({"error": "unknown preset"}, status_code=404)
     from .presets import SPEED

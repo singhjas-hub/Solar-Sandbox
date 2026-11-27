@@ -186,12 +186,18 @@ def binary_suns():
     return to_barycentric(suns + planets)  # no asteroid belt: it wouldn't survive two suns
 
 
-def rogue_planet():
-    """A rogue planet 10x Jupiter's mass swings past Earth (closest approach after ~300 days).
-    Earth is knocked onto a stretched orbit and the outer planets are disturbed."""
+def rogue_planet(variant=None):
+    """A rogue planet 10x Jupiter's mass enters the solar system. Each time you load it, it either
+    swings past Earth (knocking it onto a stretched orbit) or, about 40% of the time, plunges
+    straight into the Sun. Pass variant="flyby" or "sun" to choose."""
+    variant = variant or ("sun" if random.random() < 0.4 else "flyby")
+    rogue = {"name": "Rogue", "type": "planet", "mass": 0.0095, "radius": 75000.0, "color": "#ff3df5"}
+    if variant == "sun":
+        bodies = to_barycentric(_solar_system())
+        bodies.append(aim_impactor(bodies, "Sun", rogue, travel_days=240, speed=0.024))
+        return bodies
     bodies = _solar_system()
-    bodies.append({"name": "Rogue", "type": "planet", "mass": 0.0095, "radius": 75000.0, "color": "#ff3df5",
-                   "x": 7.9628, "y": -0.2977, "z": 0.05, "vx": -0.025799, "vy": 0.003226, "vz": 0.0})
+    bodies.append({**rogue, "x": 7.9628, "y": -0.2977, "z": 0.05, "vx": -0.025799, "vy": 0.003226, "vz": 0.0})
     return to_barycentric(bodies)
 
 
@@ -207,7 +213,7 @@ def rogue_star():
 PRESETS = {
     "solar-system": ("The real solar system: Sun, eight planets and the asteroid belt", solar_system),
     "asteroid-impact": ("An asteroid is on a collision course with Earth", asteroid_impact),
-    "rogue-planet": ("A rogue planet 10x Jupiter's mass swings past Earth", rogue_planet),
+    "rogue-planet": ("A rogue planet 10x Jupiter's mass: past Earth, or into the Sun", rogue_planet),
     "rogue-star": ("A brown dwarf star tears through the solar system", rogue_star),
     "jupiter-star": ("What if Jupiter were 80x heavier (a tiny star)?", jupiter_star),
     "binary-suns": ("Two suns orbiting each other, Earth to Saturn around them", binary_suns),
@@ -223,7 +229,8 @@ def list_presets():
     return [{"id": k, "description": v[0], **({"speed": SPEED[k]} if k in SPEED else {})} for k, v in PRESETS.items()]
 
 
-def get_preset(name):
+def get_preset(name, variant=None):
     if name not in PRESETS:
         return None
-    return copy.deepcopy(PRESETS[name][1]())
+    fn = PRESETS[name][1]
+    return copy.deepcopy(fn(variant) if variant and name == "rogue-planet" else fn())

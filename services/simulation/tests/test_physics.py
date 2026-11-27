@@ -62,8 +62,8 @@ def orbit_elements(body, central):
     return (-mu / (2 * energy) if energy < 0 else math.inf), e
 
 
-def run_preset(name, days, dt=0.5):
-    sim = NBodySystem(get_preset(name))
+def run_preset(name, days, dt=0.5, variant=None):
+    sim = NBodySystem(get_preset(name, variant))
     events = []
     for _ in range(int(days / dt / 20)):
         events += sim.step(dt, 20)
@@ -71,7 +71,7 @@ def run_preset(name, days, dt=0.5):
 
 
 def test_rogue_planet_disturbs_earth():
-    bodies, _ = run_preset("rogue-planet", 2 * 365)
+    bodies, _ = run_preset("rogue-planet", 2 * 365, variant="flyby")
     a, e = orbit_elements(bodies["Earth"], bodies["Sun"])
     assert e > 0.2, f"Earth orbit should be visibly stretched by the flyby (e={e:.2f})"
 
@@ -256,3 +256,9 @@ def test_adaptive_steps_keep_close_orbits_accurate():
     sim.step(2.0, 10)
     p = sim.to_bodies()[1]
     assert abs(math.hypot(p["x"], p["y"]) - 0.05) < 0.005
+
+
+def test_rogue_planet_sometimes_hits_the_sun():
+    _, events = run_preset("rogue-planet", 300, variant="sun")
+    hit = [e for e in events if e["absorbed"] == "Rogue"]
+    assert hit and hit[0]["survivor"] == "Sun"
