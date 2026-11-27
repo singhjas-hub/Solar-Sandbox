@@ -25,6 +25,7 @@ const UPSTREAMS = {
   scenarios: process.env.SCENARIOS_URL || "http://localhost:8102",
   stats: process.env.STATS_URL || "http://localhost:8103",
   realtime: process.env.REALTIME_URL || "http://localhost:8104",
+  agent: process.env.AGENT_URL || "http://localhost:8105",
 };
 
 // ------------------------------------------------------------------ route table
@@ -41,6 +42,8 @@ const ROUTES = [
   { method: "GET", path: "/api/scenarios/:id", auth: "user", upstream: "scenarios", to: "/scenarios/:id" },
   { method: "PUT", path: "/api/scenarios/:id", auth: "user", upstream: "scenarios", to: "/scenarios/:id" },
   { method: "DELETE", path: "/api/scenarios/:id", auth: "user", upstream: "scenarios", to: "/scenarios/:id" },
+  { method: "POST", path: "/api/agent/chat", auth: "user", upstream: "agent", to: "/chat" },
+  { method: "GET", path: "/api/agent/capabilities", auth: "user", upstream: "agent", to: "/capabilities" },
   { method: "GET", path: "/api/admin/stats", auth: "admin", upstream: "stats", to: "/stats" },
   { method: "GET", path: "/api/admin/usage", auth: "admin", upstream: "stats", to: "/usage/recent" },
   { method: "GET", path: "/api/admin/events", auth: "admin", upstream: "stats", to: "/events" },
@@ -140,7 +143,7 @@ async function servicesHealth(req, res) {
 // Each internal service has a /chaos switch. The gateway finds every replica of a service
 // (Docker/Kubernetes DNS returns one address per replica; in Kubernetes via the headless
 // "<name>-pods" service) so you can break one copy or all of them.
-const CHAOS_SERVICES = ["simulation", "scenarios", "realtime", "stats"];
+const CHAOS_SERVICES = ["simulation", "scenarios", "realtime", "stats", "agent"];
 
 async function replicas(service) {
   const base = new URL(UPSTREAMS[service]);

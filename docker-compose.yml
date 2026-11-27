@@ -63,6 +63,18 @@ services:
       SIMULATION_URL: http://simulation:8000
     depends_on: [kafka, simulation]
 
+  agent:
+    build: ./services/agent
+    environment:
+      <<: *common-env
+      # Amazon Bedrock (optional): put AWS credentials in .env; without them the agent uses its offline parser
+      AGENT_MODE: ${AGENT_MODE:-auto}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+      BEDROCK_MODEL_ID: ${BEDROCK_MODEL_ID:-anthropic.claude-3-haiku-20240307-v1:0}
+
   gateway:
     build:
       context: .
@@ -80,6 +92,7 @@ services:
       SCENARIOS_URL: http://scenarios:8000
       STATS_URL: http://stats:8000
       REALTIME_URL: http://realtime:8000
+      AGENT_URL: http://agent:8000
     depends_on:
       postgres: { condition: service_healthy }
       kafka: { condition: service_started }

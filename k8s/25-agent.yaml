@@ -1,0 +1,47 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: agent, namespace: solar-sandbox, labels: { app: agent } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: agent } }
+  template:
+    metadata:
+      labels: { app: agent }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "8000", prometheus.io/path: /metrics }
+    spec:
+      containers:
+        - name: agent
+          image: IMAGE_REGISTRY/solar-sandbox-agent:IMAGE_TAG
+          imagePullPolicy: Always
+          ports: [{ containerPort: 8000 }]
+          env:
+            - name: INTERNAL_TOKEN
+              valueFrom: { secretKeyRef: { name: solar-secrets, key: INTERNAL_TOKEN } }
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom: { secretKeyRef: { name: solar-secrets, key: AWS_ACCESS_KEY_ID } }
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom: { secretKeyRef: { name: solar-secrets, key: AWS_SECRET_ACCESS_KEY } }
+            - { name: AWS_REGION, value: "us-east-1" }
+            - { name: PORT, value: "8000" }
+          readinessProbe: { httpGet: { path: /health, port: 8000 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /health, port: 8000 }, initialDelaySeconds: 20, periodSeconds: 10 }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+---
+# Headless service: DNS returns every pod's address, so the gateway's outage demo can reach each copy
+apiVersion: v1
+kind: Service
+metadata: { name: agent-pods, namespace: solar-sandbox }
+spec:
+  clusterIP: None
+  selector: { app: agent }
+  ports: [{ port: 8000 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: agent, namespace: solar-sandbox }
+spec:
+  type: ClusterIP
+  selector: { app: agent }
+  ports: [{ port: 8000, targetPort: 8000 }]

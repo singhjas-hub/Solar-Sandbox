@@ -15,7 +15,7 @@ build() { # name context dockerfile
   docker push "$REGISTRY/$repo:$TAG"
 }
 build gateway . services/gateway/Dockerfile
-for s in simulation scenarios stats realtime; do build "$s" "services/$s" "services/$s/Dockerfile"; done
+for s in simulation scenarios stats realtime agent; do build "$s" "services/$s" "services/$s/Dockerfile"; done
 
 mkdir -p k8s/rendered
 for f in k8s/*.yaml; do
@@ -23,6 +23,6 @@ for f in k8s/*.yaml; do
   sed -e "s|IMAGE_REGISTRY|$REGISTRY|g" -e "s|IMAGE_TAG|$TAG|g" "$f" > "k8s/rendered/$(basename "$f")"
 done
 kubectl apply -f k8s/rendered/
-kubectl -n solar-sandbox rollout restart deployment gateway simulation scenarios stats realtime
+kubectl -n solar-sandbox rollout restart deployment gateway simulation scenarios stats realtime agent
 echo "Waiting for the load balancer address (can take 2-3 minutes)..."
 kubectl -n solar-sandbox get service gateway -w

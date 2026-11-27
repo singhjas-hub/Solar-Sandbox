@@ -12,6 +12,7 @@ $services = @{
   "scenarios"  = @{ context = "services/scenarios"; file = "services/scenarios/Dockerfile" }
   "stats"      = @{ context = "services/stats"; file = "services/stats/Dockerfile" }
   "realtime"   = @{ context = "services/realtime"; file = "services/realtime/Dockerfile" }
+  "agent"      = @{ context = "services/agent"; file = "services/agent/Dockerfile" }
 }
 foreach ($name in $services.Keys) {
   $repo = "solar-sandbox-$name"
@@ -28,6 +29,6 @@ Get-ChildItem k8s/*.yaml | Where-Object { $_.Name -ne "eks-cluster.yaml" } | For
     Set-Content "k8s/rendered/$($_.Name)"
 }
 kubectl apply -f k8s/rendered/
-kubectl -n solar-sandbox rollout restart deployment gateway simulation scenarios stats realtime
+kubectl -n solar-sandbox rollout restart deployment gateway simulation scenarios stats realtime agent
 Write-Host "`nWaiting for the load balancer address (can take 2-3 minutes)..."
 kubectl -n solar-sandbox get service gateway -w

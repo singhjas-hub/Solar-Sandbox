@@ -17,6 +17,9 @@ stringData:
   ADMIN_PASSWORD: admin123
   POSTGRES_PASSWORD: solarpass
   DATABASE_URL: postgresql://solar:solarpass@postgres:5432/solarsandbox
+  # Optional Bedrock credentials for the AI agent (better: give the nodes an IAM role with bedrock:InvokeModel)
+  AWS_ACCESS_KEY_ID: ""
+  AWS_SECRET_ACCESS_KEY: ""
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -33,3 +36,5 @@ data:
   SCENARIOS_PODS_HOST: scenarios-pods
   STATS_PODS_HOST: stats-pods
   REALTIME_PODS_HOST: realtime-pods
+  AGENT_URL: http://agent:8000
+  AGENT_PODS_HOST: agent-pods

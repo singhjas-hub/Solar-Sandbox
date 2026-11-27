@@ -4,7 +4,7 @@ global:
 scrape_configs:
   - job_name: solar-sandbox
     dns_sd_configs:        # finds every replica (e.g. both simulation containers)
-      - names: [simulation, scenarios, stats, realtime]
+      - names: [simulation, scenarios, stats, realtime, agent]
         type: A
         port: 8000
     relabel_configs:
