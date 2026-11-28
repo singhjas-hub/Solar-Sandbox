@@ -38,7 +38,7 @@
     <span id="sim-time">Day 0</span>
     <span id="conn" class="pill">offline</span>
     <span class="spacer"></span>
-    <button id="btn-agent" class="secondary">🤖 Ask AI</button>
+    <button id="btn-agent" class="secondary">Ask AI</button>
     <button id="btn-chaos" class="secondary hidden">Outage demo</button>
     <button id="btn-admin" class="secondary hidden">Admin stats</button>
     <span id="who" class="muted"></span>
@@ -47,8 +47,8 @@
 
   <!-- left: controls -->
   <aside id="controls" class="panel hidden">
-    <section>
-      <h3>Simulation</h3>
+    <details class="sec" open>
+      <summary>Simulation</summary>
       <label>Start from
         <select id="preset"></select>
       </label>
@@ -72,20 +72,20 @@
       </label>
       <label class="check"><input id="trails" type="checkbox" checked> Show orbit trails</label>
       <label class="check"><input id="labels" type="checkbox" checked> Show names</label>
-    </section>
+    </details>
 
-    <section>
-      <h3>Sky &amp; view</h3>
+    <details class="sec">
+      <summary>Sky &amp; view</summary>
       <label class="check"><input id="sky-milkyway" type="checkbox" checked> Milky Way</label>
       <label class="check"><input id="sky-constellations" type="checkbox" checked> Constellation names</label>
       <label class="check"><input id="sky-starnames" type="checkbox" checked> Bright star names</label>
       <button id="btn-reset-view" class="secondary">Reset view (R)</button>
       <p class="keys muted"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> fly &nbsp; <kbd>Q</kbd>/<kbd>E</kbd> down/up<br>
         <kbd>←</kbd><kbd>↑</kbd><kbd>↓</kbd><kbd>→</kbd> look around &nbsp; <kbd>Shift</kbd> faster</p>
-    </section>
+    </details>
 
-    <section>
-      <h3>Add an object</h3>
+    <details class="sec" open>
+      <summary>Add an object</summary>
       <div class="row">
         <label>Type
           <select id="add-type">
@@ -115,17 +115,17 @@
         </label>
       </div>
       <button id="btn-add">Add to simulation</button>
-    </section>
+    </details>
 
-    <section>
-      <h3>Saved scenarios</h3>
+    <details class="sec">
+      <summary>Saved scenarios</summary>
       <div class="row">
         <input id="save-name" placeholder="Scenario name">
         <button id="btn-save">Save</button>
       </div>
       <label class="check"><input id="save-public" type="checkbox"> Share publicly</label>
       <ul id="scenario-list" class="list"></ul>
-    </section>
+    </details>
   </aside>
 
   <!-- right: selected body -->
@@ -164,7 +164,7 @@
         </select>
       </label>
     </div>
-    <button id="btn-launch" class="danger wide">☄️ Launch asteroid</button>
+    <button id="btn-launch" class="danger wide">Launch asteroid</button>
     <button id="btn-close-sel" class="link">Close</button>
   </aside>
 
@@ -194,7 +194,7 @@
 
   <!-- AI agent: plain-English experiments -->
   <div id="agent-panel" class="hidden">
-    <div class="row between"><strong>🤖 Solar Sandbox AI</strong><span id="agent-mode" class="pill"></span><button id="btn-agent-close" class="link">Close</button></div>
+    <div class="row between"><strong>Solar Sandbox AI</strong><span id="agent-mode" class="pill"></span><button id="btn-agent-close" class="link">Close</button></div>
     <div id="agent-log"></div>
     <div id="agent-suggestions">
       <button class="chip">Make the Sun twice as heavy</button>

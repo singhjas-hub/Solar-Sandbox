@@ -25,12 +25,20 @@ async function api(method, path, body) {
   return data;
 }
 
-function toast(text, ms = 4500) {
+// Notifications: a small coloured title, the message, and a bar that shows how long it stays.
+// kind: info | impact | danger | success | cosmic | warn
+const TOAST_TITLES = { info: "Notice", impact: "Impact", danger: "Orbit disturbed", success: "Recovered", cosmic: "Black hole", warn: "System" };
+function toast(text, ms = 4500, kind = "info", title) {
   const el = document.createElement("div");
-  el.className = "toast"; el.textContent = text;
+  el.className = `toast ${kind}`;
+  el.style.setProperty("--life", `${ms}ms`);
+  const t = document.createElement("div"); t.className = "t-title"; t.textContent = title || TOAST_TITLES[kind] || "Notice";
+  const b = document.createElement("div"); b.className = "t-body"; b.textContent = text;
+  const bar = document.createElement("div"); bar.className = "t-bar";
+  el.append(t, b, bar);
   $("toasts").appendChild(el);
   while ($("toasts").children.length > 4) $("toasts").firstChild.remove(); // keep the newest 4
-  setTimeout(() => el.remove(), ms);
+  setTimeout(() => { el.classList.add("leaving"); setTimeout(() => el.remove(), 300); }, ms);
 }
 
 // ------------------------------------------------------------------ three.js scene
@@ -155,12 +163,12 @@ function applyFrame(msg) {
     let v = visuals.get(b.name);
     if (!v) { v = makeVisual(b); visuals.set(b.name, v); }
     if (msg.resetTrails) { v.count = 0; v.wasBound = undefined; v.boundFrames = 0; v.baseline = undefined; v.framesSinceLoad = 0;
-      v.disturbed = false; v.trailColor.copy(v.normalColor); }
+      v.disturbed = false; v.showTrail = false; v.redFrames = 0; v.okFrames = 0; v.trailColor.copy(v.normalColor); }
     v.prev.copy(v.group.position.lengthSq() ? v.group.position : toScene(b));
     toScene(b, v.curr);
     v.body = b;
     resizeVisual(v);
-    if (msg.running && $("trails").checked && (!v.belt || v.disturbed)) pushTrail(v, v.curr);
+    if (msg.running && $("trails").checked && (!v.belt || v.showTrail)) pushTrail(v, v.curr);
   }
   lastBodies = msg.bodies;
   checkEscapes(msg);
@@ -198,24 +206,32 @@ function updateOrbitHealth() {
     } else {
       const others = anchors.filter((a) => a.name !== b.name);
       if (!others.length) continue;
-      // what this body goes around: whatever pulls hardest on it
-      const anchor = others.reduce((best, a) => (a.mass / ((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2) >
-        best.mass / ((best.x - b.x) ** 2 + (best.y - b.y) ** 2 + (best.z - b.z) ** 2) ? a : best));
+      // Always measure against what the body NORMALLY orbits (picked once, when the baseline is taken).
+      // Re-picking the "strongest pull" every frame made bodies flip between two stars and flicker.
+      const pull = (a) => a.mass / ((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2);
+      const home = v.baseline && others.find((a) => a.name === v.baseline.anchor);
+      const anchor = home || others.reduce((best, a) => (pull(a) > pull(best) ? a : best));
       const o = orbitInfo(b, anchor);
       if (!v.baseline) { if (v.framesSinceLoad >= 3 && o.bound) v.baseline = { a: o.a, e: o.e, anchor: anchor.name }; continue; }
       const da = o.bound ? Math.abs(o.a - v.baseline.a) / v.baseline.a : Infinity, de = Math.abs(o.e - v.baseline.e);
-      disturbed = !o.bound || anchor.name !== v.baseline.anchor || da > 0.06 || de > 0.06;
-      recovered = o.bound && anchor.name === v.baseline.anchor && da < 0.03 && de < 0.03;
+      disturbed = !home || !o.bound || da > 0.08 || de > 0.08;
+      recovered = !!home && o.bound && da < 0.03 && de < 0.03;
     }
+    // A change has to last before the colour changes (about 0.5 s to turn red, 3 s to recover),
+    // so a body hovering near the threshold can't flicker
+    v.redFrames = disturbed ? (v.redFrames || 0) + 1 : 0;
+    v.okFrames = recovered ? (v.okFrames || 0) + 1 : 0;
+    disturbed = v.redFrames >= 10;
+    recovered = v.okFrames >= 60;
     if (!v.disturbed && disturbed) {
       v.disturbed = true;
       v.trailColor.copy(RED);
-      if (v.belt) v.count = 0; // belt rocks only show a trail while knocked off course
-      if (b.type === "planet" || b.type === "star") toast(`🔴 ${b.name}'s orbit has been disturbed: its trail is now red`, 5000);
+      if (v.belt) { v.count = 0; v.showTrail = true; } // belt rocks only get a trail once knocked off course
+      if (b.type === "planet" || b.type === "star") toast(`${b.name} has been knocked off its normal orbit. Its trail is red from this point.`, 5000, "danger");
     } else if (v.disturbed && recovered) {
       v.disturbed = false;
       v.trailColor.copy(v.normalColor);
-      if (b.type === "planet" || b.type === "star") toast(`🟢 ${b.name} is back on its normal orbit`, 5000);
+      if (b.type === "planet" || b.type === "star") toast(`${b.name} has settled back onto its normal orbit.`, 5000, "success");
     }
   }
 }
@@ -231,8 +247,8 @@ function checkEscapes(msg) {
     const bound = orbitInfo(b, star).bound;
     v.boundFrames = bound ? Math.max(1, (v.boundFrames || 0) + 1) : Math.min(-1, (v.boundFrames || 0) - 1);
     if (v.wasBound === undefined && Math.abs(v.boundFrames) >= 5) v.wasBound = bound;
-    if (v.wasBound === true && v.boundFrames <= -10) { v.wasBound = false; toast(`🚀 ${b.name} has been flung out of orbit around ${star.name}!`); }
-    if (v.wasBound === false && v.boundFrames >= 10) { v.wasBound = true; toast(`🪐 ${b.name} was captured into orbit around ${star.name}`); }
+    if (v.wasBound === true && v.boundFrames <= -10) { v.wasBound = false; toast(`${b.name} has been flung out of orbit around ${star.name}.`, 6000, "danger", "Escape"); }
+    if (v.wasBound === false && v.boundFrames >= 10) { v.wasBound = true; toast(`${b.name} was captured into orbit around ${star.name}.`, 6000, "success", "Captured"); }
   }
 }
 
@@ -244,7 +260,7 @@ function showDisruption(ev) {
   fx.explode(toScene(ev), { size: v ? visualRadius(v.body) * 1.3 : 0.3, tier: "planetary",
     color: 0xffb070, debrisColor: v ? v.body.color : "#ffaa66", follow: null });
   if (hole) hole.flare = 1;
-  toast(`🌀 ${ev.body} was spaghettified by the ${ev.by}: its near side was pulled so much harder than its far side that it was torn into ${ev.fragments} fragments, now stretching into a stream.`, 9000);
+  toast(`${ev.body} was torn apart by the ${ev.by}. Its near side was pulled much harder than its far side, ripping it into ${ev.fragments} fragments that stretch into a stream.`, 9000, "cosmic", "Spaghettification");
 }
 
 function impactTier(ev) {
@@ -277,8 +293,8 @@ function showImpact(ev) {
       fx.explode(survivor.group.position.clone(), { size: visualRadius(survivor.body) * 1.2, tier: "small", color: 0x9ec8ff, follow: survivor.group });
     }
     if (!pieces) toast(big
-      ? `🕳️ ${ev.absorbed} crossed the event horizon of the ${ev.survivor} in one piece. The hole is so big that its tides are gentle at the horizon: no spaghettification.`
-      : `🕳️ ${ev.absorbed} fell into the ${ev.survivor}`, 9000);
+      ? `${ev.absorbed} crossed the event horizon of the ${ev.survivor} in one piece. A hole this big has gentle tides at its horizon, so nothing is spaghettified.`
+      : `${ev.absorbed} fell into the ${ev.survivor}.`, 9000, "cosmic", "Event horizon");
     return;
   }
   const tier = impactTier(ev);
@@ -294,7 +310,7 @@ function showImpact(ev) {
   if (!(absorbed && absorbed.belt)) {
     const energy = describeEnergy(ev.energy_megatons);
     const verb = tier === "cataclysm" ? "was destroyed by" : "crashed into";
-    toast(`💥 ${ev.absorbed} ${verb} ${ev.survivor} at ${fmt(ev.impact_speed_kms)} km/s: ${energy}`, 8000);
+    toast(`${ev.absorbed} ${verb} ${ev.survivor} at ${fmt(ev.impact_speed_kms)} km/s: ${energy}.`, 8000, "impact", tier === "cataclysm" ? "Cataclysm" : "Impact");
   }
 }
 
@@ -478,7 +494,7 @@ function animate() {
     if (ring) ring.lookAt(camera.position);
     // asteroids only get a name tag when selected, so the belt doesn't bury the planets in labels
     v.label.visible = showLabels && (v.body.type !== "asteroid" || selected === v.body.name);
-    v.trail.visible = showTrails && (!v.belt || v.disturbed);
+    v.trail.visible = showTrails && (!v.belt || v.showTrail);
     v.model.update(dt, v.flare || 0);
     if (v.flare > 0) v.flare = Math.max(0, v.flare - dt / 7);
     if (v.heat > 0) { // red-hot after an impact, cooling down over ~4 seconds
@@ -573,11 +589,11 @@ const fmt = (x) => (Math.abs(x) >= 1e5 || (Math.abs(x) < 0.01 && x !== 0) ? x.to
 const issues = new Map();
 function setIssue(key, text) {
   if (text) issues.set(key, text); else issues.delete(key);
-  $("banner").innerHTML = [...issues.values()].map((t) => `<div>⚠️ ${escapeHtml(t)}</div>`).join("");
+  $("banner").innerHTML = [...issues.values()].map((t) => `<div>${escapeHtml(t)}</div>`).join("");
   $("banner").classList.toggle("hidden", issues.size === 0);
 }
 function physicsStatus(msg) {
-  if (msg.ok) { setIssue("simulation", null); toast(`✅ Physics service is back (it was down for ${(msg.down_ms / 1000).toFixed(1)} s)`); }
+  if (msg.ok) { setIssue("simulation", null); toast(`The physics service is back after ${(msg.down_ms / 1000).toFixed(1)} s down.`, 5000, "success", "Service restored"); }
   else setIssue("simulation", "Physics service unavailable: the simulation is frozen until it comes back. Saved scenarios still work.");
 }
 
@@ -588,7 +604,7 @@ function connect() {
   const ws = new WebSocket(`${proto}://${location.host}/api/stream?token=${encodeURIComponent(auth.token)}`);
   state.ws = ws;
   ws.onopen = () => { $("conn").textContent = "live"; $("conn").classList.add("ok");
-    if (issues.has("realtime")) { toast("✅ Live connection restored"); setIssue("realtime", null); } };
+    if (issues.has("realtime")) { toast("Live connection restored.", 4500, "success", "Service restored"); setIssue("realtime", null); } };
   ws.onclose = () => {
     $("conn").textContent = "offline"; $("conn").classList.remove("ok");
     if (auth.token && state.ws === ws) setIssue("realtime", "Live simulation connection lost (realtime service unreachable): reconnecting every 2 s…");
@@ -598,9 +614,9 @@ function connect() {
     const msg = JSON.parse(m.data);
     if (msg.type === "hello") { send({ type: "speed", daysPerSecond: speedValue() }); send({ type: "load", preset: state.preset }); send({ type: "play" }); }
     else if (msg.type === "frame") applyFrame(msg);
-    else if (msg.type === "event" && msg.event.type === "launched") toast(`☄️ ${msg.event.name} launched at ${msg.event.target}: impact in ${msg.event.impact_in_days} days`);
+    else if (msg.type === "event" && msg.event.type === "launched") toast(`${msg.event.name} is on its way to ${msg.event.target}. Impact in ${msg.event.impact_in_days} days.`, 5000, "impact", "Launched");
     else if (msg.type === "status") physicsStatus(msg);
-    else if (msg.type === "error") toast(`⚠️ ${msg.error}`);
+    else if (msg.type === "error") toast(msg.error, 5000, "warn");
   };
 }
 
