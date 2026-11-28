@@ -2,7 +2,7 @@
 
 POST /chat {"message": "...", "state": {...}} -> {"reply": "...", "actions": [...], "mode": "bedrock" | "offline"}
 
-With AWS credentials and AGENT_MODE=bedrock (the default when credentials exist), the message goes to a
+With AGENT_MODE=bedrock (opt-in, it is billed per message) and AWS credentials, the message goes to a
 Claude model on Amazon Bedrock with "tools" describing what it can do to the simulation; the model's
 tool calls are validated and returned as actions. Without Bedrock it falls back to a rule-based parser.
 The browser applies the actions to its live session, so the agent only ever sees a summary of the state.
@@ -50,7 +50,7 @@ def bedrock_client():
 
 
 def bedrock_enabled() -> bool:
-    mode = os.getenv("AGENT_MODE", "auto")
+    mode = os.getenv("AGENT_MODE", "offline")  # Bedrock is opt-in: it is billed per message
     if mode == "offline":
         return False
     if mode == "bedrock":

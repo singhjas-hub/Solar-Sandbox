@@ -68,7 +68,7 @@ services:
     environment:
       <<: *common-env
       # Amazon Bedrock (optional): put AWS credentials in .env; without them the agent uses its offline parser
-      AGENT_MODE: ${AGENT_MODE:-auto}
+      AGENT_MODE: ${AGENT_MODE:-offline}   # "bedrock" to use Claude on Amazon Bedrock (costs a little per message)
       AWS_REGION: ${AWS_REGION:-us-east-1}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}

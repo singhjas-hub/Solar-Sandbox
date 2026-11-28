@@ -115,7 +115,8 @@ frames = await liveRun((send) => { send({ type: "load", preset: "solar-system" }
 const dists = frames.map(earthDist).filter(Number.isFinite);
 check("speeding Earth up 30% stretches its orbit", Math.max(...dists) > 1.6, `max distance ${Math.max(...dists).toFixed(2)} AU`);
 
-frames = await liveRun((send) => { send({ type: "load", preset: "rogue-planet" }); send({ type: "speed", daysPerSecond: 400 }); send({ type: "play" }); }, 4500);
+const flyby = await api("GET", "/api/presets/rogue-planet?variant=flyby", { token });
+frames = await liveRun((send) => { send({ type: "load", bodies: flyby.data.bodies }); send({ type: "speed", daysPerSecond: 400 }); send({ type: "play" }); }, 4500);
 last = frames[frames.length - 1];
 const ed = frames.map(earthDist).filter(Number.isFinite);
 check("rogue planet pushes Earth off its circular orbit", Math.max(...ed) - Math.min(...ed.slice(-15)) > 0.25 || Math.max(...ed) > 1.25,

@@ -47,7 +47,7 @@ Prometheus/Grafana monitoring and a load-testing tool to demonstrate scaling.
 | **Accounts and access control** | Register/login with JWT; user and admin roles; per-user rate limiting; internal services reject anything that doesn't come through the gateway |
 | **Usage statistics** | Every endpoint call is recorded (latency, status, user) through Kafka; admins see count, errors and avg/p50/p95/p99 latency per endpoint |
 | **Scalable** | Physics service is stateless, with a Kubernetes HorizontalPodAutoscaler from 2 to 10 pods |
-| **AI agent** | Click **🤖 Ask AI** and type experiments in plain English ("make the Sun twice as heavy", "throw a 300 km asteroid at Mars", "show me a black hole") or ask questions ("which planet is closest to the Sun?"). Runs on Amazon Bedrock (Claude, with tool use) when AWS credentials are configured, otherwise on a built-in offline parser |
+| **AI agent** | Click **🤖 Ask AI** and type experiments in plain English ("make the Sun twice as heavy", "throw a 300 km asteroid at Mars", "show me a black hole") or ask questions ("which planet is closest to the Sun?"). Runs on a built-in offline parser by default (free), or on Amazon Bedrock (Claude, with tool use) if you switch it on |
 | **Disturbed-orbit trails** | Every planet, star and asteroid remembers its normal orbit. When something knocks it off, its trail turns red from that moment, and once it settles back the trail returns to its normal colour. You can see at a glance which bodies were affected |
 | **Monitoring** | `/metrics` on every service, Prometheus scraping and a Grafana dashboard |
 
@@ -321,12 +321,13 @@ docker-compose.yml     Whole stack locally
 
 ## AI agent setup (Amazon Bedrock)
 
-Without any setup the agent runs in **offline mode** (a rule-based parser that understands the common requests).
+By default the agent runs in **offline mode**: a rule-based parser that understands the common requests.
+It uses no AI model and costs nothing. Amazon Bedrock is opt-in because it is billed per message.
 To use Claude on Amazon Bedrock:
 1. In the AWS console, open **Amazon Bedrock → Model access** and enable an Anthropic Claude model (the default is Claude 3 Haiku).
 2. Locally: put `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN` for temporary credentials) in `.env`, then `docker compose up --build`.
    On EKS: give the node role the `bedrock:InvokeModel` permission, or put the keys in the `solar-secrets` secret.
-3. Optional: `BEDROCK_MODEL_ID` to pick another model, `AGENT_MODE=offline` to force offline mode.
+3. Set `AGENT_MODE=bedrock`. Optional: `BEDROCK_MODEL_ID` to pick another model.
 
 The chat panel shows which mode answered. If Bedrock fails, the agent automatically answers in offline mode and says why.
 
@@ -342,4 +343,4 @@ The chat panel shows which mode answered. If Bedrock fails, the agent automatica
 | `KAFKA_BROKERS` | gateway, realtime, stats | HTTP fallback to stats |
 | `FPS`, `MAX_SESSIONS` | realtime | 20, 200 |
 | `WORKERS` | simulation | 1 |
-| `AGENT_MODE`, `BEDROCK_MODEL_ID`, `AWS_*` | agent | `auto` (Bedrock when credentials exist), Claude 3 Haiku |
+| `AGENT_MODE`, `BEDROCK_MODEL_ID`, `AWS_*` | agent | `offline` (free); `bedrock` to use Claude 3 Haiku on Bedrock |
