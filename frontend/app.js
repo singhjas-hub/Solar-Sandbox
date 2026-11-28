@@ -107,12 +107,13 @@ function makeVisual(b) {
   if (!isPiece(b)) group.add(label); // debris and fragments never get name tags
 
   // trails store a colour per point: the stretch after an orbit was disturbed is red
-  const trailLen = isPiece(b) ? 90 : TRAIL_POINTS;
+  const trailLen = isPiece(b) ? 90 : isBeltAsteroid(b) ? 160 : TRAIL_POINTS;
   const trailGeo = new THREE.BufferGeometry();
   trailGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(trailLen * 3), 3));
   trailGeo.setAttribute("color", new THREE.BufferAttribute(new Float32Array(trailLen * 3), 3));
   trailGeo.setDrawRange(0, 0);
-  const trail = new THREE.Line(trailGeo, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: isPiece(b) ? 0.55 : 0.45 }));
+  const trail = new THREE.Line(trailGeo, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true,
+    opacity: isPiece(b) ? 0.55 : isBeltAsteroid(b) ? 0.3 : 0.45, depthWrite: false }));
   trail.frustumCulled = false;
   scene.add(group, trail);
   const belt = isBeltAsteroid(b);
@@ -184,38 +185,49 @@ function applyFrame(msg) {
   if (selected) updateInspector();
 }
 
+function beltTrailsShown() { let n = 0; for (const v of visuals.values()) if (v.belt && v.showTrail) n++; return n; }
+
 // Orbit health: each body remembers its normal orbit (size, shape, what it goes around). When
 // something knocks it off that orbit its trail turns red from that point on; once it settles back
 // the trail returns to its normal colour. Stars use their distance from the system's centre of mass.
 const RED = new THREE.Color(0xff2a2a);
 function updateOrbitHealth() {
   const anchors = lastBodies.filter((b) => b.type === "star" || b.type === "blackhole");
-  const massive = lastBodies.filter((b) => !isPiece(b) && b.mass > 1e-11);
-  const M = massive.reduce((s, b) => s + b.mass, 0);
-  const bary = M ? ["x", "y", "z"].map((k) => massive.reduce((s, b) => s + b.mass * b[k], 0) / M) : [0, 0, 0];
   for (const v of visuals.values()) {
     const b = v.body;
     if (isPiece(b) || b.type === "blackhole") continue;
     v.framesSinceLoad++;
     let disturbed, recovered;
-    if (b.type === "star") {
-      const d = Math.hypot(b.x - bary[0], b.y - bary[1], b.z - bary[2]);
-      if (!v.baseline) { if (v.framesSinceLoad >= 3) v.baseline = { d }; continue; }
-      disturbed = Math.abs(d - v.baseline.d) > 0.05;
-      recovered = Math.abs(d - v.baseline.d) < 0.025;
+    const others = anchors.filter((a) => a.name !== b.name);
+    const pull = (a) => a.mass / ((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2);
+    if (!v.baseline) {
+      if (v.framesSinceLoad < 3) continue;
+      // Decide once how to judge this body:
+      //   orbit    - it circles something (planets, asteroids, a star in a pair): watch its orbit's size and shape
+      //   velocity - the system's main star: watch whether its own motion changes
+      //   (none)   - a visitor passing through (rogue star, brown dwarf): it has no normal orbit to lose
+      const anchor = others.length ? others.reduce((best, a) => (pull(a) > pull(best) ? a : best)) : null;
+      const o = anchor ? orbitInfo(b, anchor) : null;
+      if (o && o.bound) v.baseline = { mode: "orbit", a: o.a, e: o.e, anchor: anchor.name };
+      else if (b.type === "star" && !others.some((a) => a.mass > b.mass)) v.baseline = { mode: "velocity", vx: b.vx, vy: b.vy, vz: b.vz };
+      else v.baseline = { mode: "none" };
+      continue;
+    }
+    if (v.baseline.mode === "none") continue;
+    if (v.baseline.mode === "velocity") {
+      const dv = Math.hypot(b.vx - v.baseline.vx, b.vy - v.baseline.vy, b.vz - v.baseline.vz); // AU/day
+      disturbed = dv > 0.0006;   // ~1 km/s change in the star's own motion
+      recovered = dv < 0.0002;
     } else {
-      const others = anchors.filter((a) => a.name !== b.name);
-      if (!others.length) continue;
-      // Always measure against what the body NORMALLY orbits (picked once, when the baseline is taken).
-      // Re-picking the "strongest pull" every frame made bodies flip between two stars and flicker.
-      const pull = (a) => a.mass / ((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2);
-      const home = v.baseline && others.find((a) => a.name === v.baseline.anchor);
-      const anchor = home || others.reduce((best, a) => (pull(a) > pull(best) ? a : best));
-      const o = orbitInfo(b, anchor);
-      if (!v.baseline) { if (v.framesSinceLoad >= 3 && o.bound) v.baseline = { a: o.a, e: o.e, anchor: anchor.name }; continue; }
-      const da = o.bound ? Math.abs(o.a - v.baseline.a) / v.baseline.a : Infinity, de = Math.abs(o.e - v.baseline.e);
-      disturbed = !home || !o.bound || da > 0.08 || de > 0.08;
-      recovered = !!home && o.bound && da < 0.03 && de < 0.03;
+      // always measure against what the body NORMALLY orbits (re-picking every frame made bodies flip)
+      const home = others.find((a) => a.name === v.baseline.anchor);
+      const o = home ? orbitInfo(b, home) : { bound: false };
+      const da = o.bound ? Math.abs(o.a - v.baseline.a) / v.baseline.a : Infinity, de = o.bound ? Math.abs(o.e - v.baseline.e) : Infinity;
+      // belt rocks need a much bigger kick before they count: a small nudge to 150 rocks just paints
+      // the whole belt red; planets react to smaller changes
+      const big = v.belt ? 0.25 : 0.08, ok = v.belt ? 0.1 : 0.03;
+      disturbed = !home || !o.bound || da > big || de > big;
+      recovered = !!home && o.bound && da < ok && de < ok;
     }
     // A change has to last before the colour changes (about 0.5 s to turn red, 3 s to recover),
     // so a body hovering near the threshold can't flicker
@@ -226,7 +238,8 @@ function updateOrbitHealth() {
     if (!v.disturbed && disturbed) {
       v.disturbed = true;
       v.trailColor.copy(RED);
-      if (v.belt) { v.count = 0; v.showTrail = true; } // belt rocks only get a trail once knocked off course
+      // belt rocks only get a (short, faint) trail once knocked well off course, and at most 25 at a time
+      if (v.belt && beltTrailsShown() < 25) { v.count = 0; v.showTrail = true; }
       if (b.type === "planet" || b.type === "star") toast(`${b.name} has been knocked off its normal orbit. Its trail is red from this point.`, 5000, "danger");
     } else if (v.disturbed && recovered) {
       v.disturbed = false;
