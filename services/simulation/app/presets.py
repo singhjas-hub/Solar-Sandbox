@@ -126,12 +126,18 @@ def aim_impactor(bodies, target, impactor, travel_days=60.0, speed=0.012, dt=0.2
     direction /= math.sqrt((direction * direction).sum())
     imp = {**impactor, "x": 0.0, "y": 0.0, "z": 0.0, "vx": 0.0, "vy": 0.0, "vz": 0.0}
     state = forward.to_bodies() + [imp]
-    # start the backwards run just outside the target (not at its centre, where its gravity well would trap it).
-    # miss > 0 aims to pass that far (AU) from the target instead of hitting it
+    # Start the backwards run OUTSIDE the target's gravity well, not at its centre: deep in the well
+    # (especially a star's) the backwards run would trap the impactor in orbit around the target, and it
+    # would then "start" right next to it. A planet's well is shallow (0.002 AU is enough); a star needs
+    # ~0.3 AU. The speed there includes what the target's gravity will add on the way in.
+    # miss > 0 aims to pass that far (AU) from the target instead of hitting it.
     side = np.cross(direction, [0.0, 0.0, 1.0])
     side /= max(1e-12, float(np.linalg.norm(side)))
-    sp = forward.pos[t] - direction * (0.002 if miss == 0 else 0.0) + side * miss
-    sv = forward.vel[t] + speed * direction
+    m_target = float(forward.mass[t])
+    r0 = 0.0 if miss else (0.3 if m_target > 1e-3 else 0.002)
+    v0 = math.sqrt(speed ** 2 + (2 * G * m_target / r0 if r0 else 0.0))
+    sp = forward.pos[t] - direction * r0 + side * miss
+    sv = forward.vel[t] + v0 * direction
     imp.update({"x": sp[0], "y": sp[1], "z": sp[2], "vx": sv[0], "vy": sv[1], "vz": sv[2]})
     back = NBodySystem(state)
     back.step(-dt, steps, collisions=False)
@@ -173,7 +179,7 @@ def supermassive_black_hole():
 
 
 def binary_suns():
-    """Two suns orbiting each other with the inner planets trying to survive around them."""
+    """Two suns orbiting each other with the whole solar system trying to survive around them."""
     m = 0.5
     d = 0.3  # AU between the suns
     v = math.sqrt(G * (2 * m) / d) / 2
@@ -182,8 +188,10 @@ def binary_suns():
         {**SUN, "name": "Sun B", "mass": m, "color": "#ff7744", "radius": 500000.0,
          "x": d / 2, "y": 0.0, "z": 0.0, "vx": 0.0, "vy": v, "vz": 0.0},
     ]
-    planets = [circular_orbit(*p, central_mass=2 * m) for p in PLANETS[2:6]]
-    return to_barycentric(suns + planets)  # no asteroid belt: it wouldn't survive two suns
+    # every planet plus the belt. The outer ones are fine circling both suns, but Mercury and Venus are
+    # too close: the two suns' changing pull throws them onto wild orbits (watch their trails turn red)
+    planets = [circular_orbit(*p, central_mass=2 * m) for p in PLANETS]
+    return to_barycentric(suns + planets + asteroid_belt())
 
 
 def rogue_planet(variant=None):
@@ -216,7 +224,7 @@ PRESETS = {
     "rogue-planet": ("A rogue planet 10x Jupiter's mass: past Earth, or into the Sun", rogue_planet),
     "rogue-star": ("A brown dwarf star tears through the solar system", rogue_star),
     "jupiter-star": ("What if Jupiter were 80x heavier (a tiny star)?", jupiter_star),
-    "binary-suns": ("Two suns orbiting each other, Earth to Saturn around them", binary_suns),
+    "binary-suns": ("Two suns orbiting each other: can the planets survive?", binary_suns),
     "small-black-hole": ("A small black hole passes Earth: spaghettification!", small_black_hole),
     "supermassive-black-hole": ("A supermassive black hole swallows the solar system whole", supermassive_black_hole),
 }

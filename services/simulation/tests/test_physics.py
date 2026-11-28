@@ -259,6 +259,15 @@ def test_adaptive_steps_keep_close_orbits_accurate():
 
 
 def test_rogue_planet_sometimes_hits_the_sun():
-    _, events = run_preset("rogue-planet", 300, variant="sun")
-    hit = [e for e in events if e["absorbed"] == "Rogue"]
-    assert hit and hit[0]["survivor"] == "Sun"
+    bodies = get_preset("rogue-planet", "sun")
+    rogue = next(b for b in bodies if b["name"] == "Rogue")
+    sun = next(b for b in bodies if b["name"] == "Sun")
+    start = math.dist((rogue["x"], rogue["y"], rogue["z"]), (sun["x"], sun["y"], sun["z"]))
+    assert start > 3, f"the rogue must start far away and fly in (it started {start:.2f} AU from the Sun)"
+    sim = NBodySystem(bodies)
+    for day in range(1, 320):
+        hit = [e for e in sim.step(0.5, 2) if e["absorbed"] == "Rogue"]
+        if hit:
+            assert hit[0]["survivor"] == "Sun" and day > 150, f"hit {hit[0]['survivor']} on day {day}"
+            return
+    raise AssertionError("the rogue never reached the Sun")
