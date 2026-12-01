@@ -73,6 +73,9 @@ def parse(message: str, state: dict) -> tuple[str, list[dict]]:
         return (f"Launching a {size:g} km asteroid at {body}. Impact in {days:g} days.",
                 [{"action": "launch_asteroid", "target": body, "radius_km": size, "travel_days": days}, {"action": "play"}])
 
+    if body and re.search(r"\b(track|follow|focus|zoom in|zoom to|go to|fly to|take me to|show me)\b", t) and not re.search(r"\b(heav|mass|asteroid|black hole)", t):
+        return f"Tracking {body}: the camera will stay with it.", [{"action": "track_body", "name": body}]
+
     if body and re.search(r"\b(remove|delete|destroy|get rid of|erase)\b", t):
         return f"Removed {body}.", [{"action": "remove_body", "name": body}]
 

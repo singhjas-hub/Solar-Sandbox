@@ -57,8 +57,9 @@ export function createFx(scene, camera) {
     for (let i = 0; i < n; i++) { dirs.push(new THREE.Vector3().randomDirection()); speeds[i] = 0.25 + Math.pow(Math.random(), 1.5) * 1.2; }
     const pGeo = new THREE.BufferGeometry();
     pGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(n * 3), 3));
-    const debris = new THREE.Points(pGeo, new THREE.PointsMaterial({ color: dcol, size: Math.max(0.04, size * 0.12), transparent: true,
-      blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true }));
+    // round, soft glowing specks (plain points would be drawn as squares, very visible up close)
+    const debris = new THREE.Points(pGeo, new THREE.PointsMaterial({ color: dcol, map: getGlowTexture(), size: Math.max(0.03, size * 0.1),
+      transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true }));
     debris.frustumCulled = false;
     group.add(debris);
 

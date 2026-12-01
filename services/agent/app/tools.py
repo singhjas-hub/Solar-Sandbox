@@ -36,6 +36,8 @@ TOOLS = [
                       "travel_days": {"type": "number"}}, "required": ["target"]}},
     {"name": "set_speed", "description": "Set how many simulated days pass per real second (0.1 to 3650).",
      "input_schema": {"type": "object", "properties": {"days_per_second": {"type": "number"}}, "required": ["days_per_second"]}},
+    {"name": "track_body", "description": "Fly the camera to a body and keep following it up close.",
+     "input_schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
     {"name": "play", "description": "Run the simulation.", "input_schema": {"type": "object", "properties": {}}},
     {"name": "pause", "description": "Pause the simulation.", "input_schema": {"type": "object", "properties": {}}},
 ]

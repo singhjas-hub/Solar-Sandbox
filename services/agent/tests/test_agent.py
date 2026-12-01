@@ -52,3 +52,8 @@ def test_model_tool_calls_are_validated():
     assert clean_action("load_scenario", {"preset": "nope"}) is None
     assert clean_action("change_mass", {"name": "Sun", "factor": 1e12})["factor"] == 1e6  # clamped
     assert clean_action("change_mass", {"name": "Sun", "factor": "lots"}) is None
+
+
+def test_camera_tracking():
+    assert acts("follow Mars") == [{"action": "track_body", "name": "Mars"}]
+    assert acts("zoom in on jupiter")[0]["name"] == "Jupiter"

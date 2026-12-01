@@ -95,6 +95,7 @@ function visibleHitAU(b) {
 const visuals = new Map(); // name -> { group, mesh, label, trail, prev, curr }
 const state = { ws: null, t: 0, running: false, preset: "solar-system" };
 let selected = null, following = false; // declared before the render loop starts
+let tracked = null, trackArriving = false, trackDist = 1, pendingTrack = null; // camera tracking (see trackBody)
 let lastBodies = [];
 let frameTime = 0, frameInterval = 50;
 
@@ -126,7 +127,7 @@ function resizeVisual(v) {
   const r = visualRadius(v.body) * (v.belt && v.disturbed ? 1.8 : 1);
   v.model.tiltGroup.scale.setScalar(r);
   if (v.group.userData.photonRing) v.group.userData.photonRing.scale.setScalar(r * 1.5);
-  v.label.position.set(0, r * 1.35 + 0.15, 0);
+  v.label.position.set(0, r * 1.3 + 0.06, 0);
   if (v.group.userData.tail) v.group.userData.tail.scale.setScalar(r);
 }
 
@@ -158,6 +159,7 @@ function applyFrame(msg) {
     if (ev.type === "collision") showImpact(ev);
     if (ev.type === "tidal-disruption") showDisruption(ev);
   }
+  if (msg.resetTrails) for (const [name, v] of [...visuals]) if (v.model.devastated) removeVisual(name); // rebuilt fresh below
   const names = new Set(msg.bodies.map((b) => b.name));
   for (const name of [...visuals.keys()]) if (!names.has(name)) removeVisual(name);
   for (const b of msg.bodies) {
@@ -172,6 +174,8 @@ function applyFrame(msg) {
     if (msg.running && $("trails").checked && (!v.belt || v.showTrail)) pushTrail(v, v.curr);
   }
   lastBodies = msg.bodies;
+  updateTrackRoster();
+  if (pendingTrack && visuals.has(pendingTrack)) { trackBody(pendingTrack); pendingTrack = null; }
   checkEscapes(msg);
   if (msg.running) updateOrbitHealth();
   // a scenario can choose its own playback speed (e.g. slow motion for the supermassive black hole)
@@ -277,6 +281,7 @@ function showDisruption(ev) {
 }
 
 function impactTier(ev) {
+  if (ev.energy_megatons > 1e12) return "cataclysm"; // planet-killer
   const starInvolved = ev.survivor_type === "star" || ev.absorbed_type === "star";
   if (ev.absorbed_type === "star" || (starInvolved && ev.absorbed_type === "planet") || ev.mass_ratio > 0.05) return "cataclysm";
   if (ev.absorbed_type === "planet" || ev.absorbed_type === "moon" || ev.mass_ratio > 1e-4) return "planetary";
@@ -298,6 +303,7 @@ function describeEnergy(mt) {
 let lastAccretionFlash = 0;
 function showImpact(ev) {
   const absorbed = visuals.get(ev.absorbed), survivor = visuals.get(ev.survivor);
+  if (tracked === ev.absorbed && survivor) { tracked = ev.survivor; trackArriving = true; _trackLast.copy(survivor.group.position); trackDist = THREE.MathUtils.clamp(visualRadius(survivor.body) * 9, 0.9, 600); renderTrackList(); }
   if (ev.horizon) { // fell into a black hole: no explosion, it simply crosses the event horizon
     const pieces = ["fragment", "debris"].includes(ev.absorbed_type) || ev.absorbed.startsWith("Belt-");
     const big = survivor && visualRadius(survivor.body) > 2;
@@ -310,6 +316,13 @@ function showImpact(ev) {
       : `${ev.absorbed} fell into the ${ev.survivor}.`, 9000, "cosmic", "Event horizon");
     return;
   }
+  if (["fragment", "debris"].includes(ev.absorbed_type)) { // debris falling back: a small puff, no notification
+    if (survivor && performance.now() - lastAccretionFlash > 150) {
+      lastAccretionFlash = performance.now();
+      fx.explode(toScene(ev), { size: 0.12, tier: "small", color: 0xffa060, follow: survivor.group });
+    }
+    return;
+  }
   const tier = impactTier(ev);
   const sizes = [absorbed, survivor].filter(Boolean).map((v) => visualRadius(v.body));
   const size = Math.max(0.2, ...sizes) * (tier === "small" ? 0.8 : 1);
@@ -319,6 +332,19 @@ function showImpact(ev) {
   if (survivor) {
     if (intoStar) survivor.flare = Math.max(survivor.flare || 0, tier === "small" ? 0.35 : 1);
     else survivor.heat = tier === "small" ? 0.6 : 1;
+    // a big enough hit changes the planet for good: molten crust, ash sky (see bodies.js devastate)
+    const r = absorbed ? absorbed.body.radius : 0;
+    if (!intoStar && ["planet", "moon"].includes(ev.survivor_type) && (ev.energy_megatons > 1e10 || r >= 100) && survivor.model.devastate) {
+      const level = THREE.MathUtils.clamp(Math.log10(ev.energy_megatons / 1e8) / 5, 0.35, 1);
+      const first = !survivor.model.devastated;
+      survivor.model.devastate(level);
+      if (first && level > 0.6) {
+        toast(ev.survivor === "Earth"
+          ? `The impact released ${describeEnergy(ev.energy_megatons).replace(/ of energy$/, "")}. Earth's crust has melted and its oceans have boiled away: nothing could survive.`
+          : `${ev.survivor}'s surface has been melted by the impact.`, 11000, "impact", ev.survivor === "Earth" ? "Extinction event" : "Surface melted");
+        return;
+      }
+    }
   }
   if (!(absorbed && absorbed.belt)) {
     const energy = describeEnergy(ev.energy_megatons);
@@ -365,6 +391,55 @@ function tidalLook(v, holes) {
   }
 }
 
+// ------------------------------------------------------------------ camera tracking
+// Pick a body (Track list, the inspector's Track button, or keys 0-9): the camera glides to a spot a
+// few body-widths away and stays with it as it moves, so you can watch what happens to it up close.
+// Mouse rotate/zoom still work while tracking; WASD, R or Esc go back to the free camera.
+const _trackDir = new THREE.Vector3(), _trackWant = new THREE.Vector3(), _trackLast = new THREE.Vector3(), _trackMove = new THREE.Vector3();
+let trackRoster = [], trackRosterKey = "";
+function trackBody(name) {
+  const v = name && visuals.get(name);
+  if (!v) return stopTracking();
+  tracked = name;
+  trackArriving = true;
+  _trackLast.copy(v.group.position);
+  // close enough to see the surface, far enough to see what's around it
+  trackDist = THREE.MathUtils.clamp(visualRadius(v.body) * 9, 0.9, 600);
+  if (selected !== name) selectBody(name);
+  $("btn-follow").textContent = "Stop tracking";
+  renderTrackList();
+}
+function stopTracking() {
+  tracked = null;
+  trackArriving = false;
+  $("btn-follow").textContent = "Track";
+  renderTrackList();
+}
+// The Track list: the stars, planets and black holes currently in the simulation, innermost first
+function updateTrackRoster() {
+  const sun = heaviestStar();
+  const list = lastBodies.filter((b) => ["star", "planet", "blackhole", "moon"].includes(b.type))
+    .sort((a, b) => (sun ? Math.hypot(a.x - sun.x, a.y - sun.y) - Math.hypot(b.x - sun.x, b.y - sun.y) : 0))
+    .map((b) => b.name);
+  const key = list.join("|");
+  if (key !== trackRosterKey) { trackRosterKey = key; trackRoster = list; renderTrackList(); }
+}
+function renderTrackList() {
+  const el = $("track-list");
+  el.innerHTML = "";
+  const free = document.createElement("button");
+  free.className = `chip${tracked ? "" : " active"}`; free.textContent = "Free camera";
+  free.onclick = () => { stopTracking(); };
+  el.appendChild(free);
+  trackRoster.forEach((name, i) => {
+    const b = document.createElement("button");
+    b.className = `chip${tracked === name ? " active" : ""}`;
+    b.textContent = i < 10 ? `${i}  ${name}` : name;
+    b.onclick = () => trackBody(name);
+    el.appendChild(b);
+  });
+}
+
 // ------------------------------------------------------------------ keyboard flight (WASD + arrows)
 // W/S forward/back, A/D left/right, E/Q up/down, Shift = faster, arrow keys turn/look, R = reset view
 const keys = new Set();
@@ -372,14 +447,17 @@ const FLIGHT_KEYS = new Set(["KeyW", "KeyA", "KeyS", "KeyD", "KeyQ", "KeyE", "Ar
 const typing = (e) => ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName);
 addEventListener("keydown", (e) => {
   if (typing(e) || !auth.token) return;
-  if (FLIGHT_KEYS.has(e.code)) { keys.add(e.code); e.preventDefault(); following = false; $("btn-follow").textContent = "Follow"; }
+  if (FLIGHT_KEYS.has(e.code)) { keys.add(e.code); e.preventDefault(); if (tracked) stopTracking(); }
+  if (e.code === "Escape" && tracked) stopTracking();
+  const digit = /^Digit(\d)$/.exec(e.code); // 0 = Sun, 1 = Mercury, 2 = Venus ... (the order of the Track list)
+  if (digit && trackRoster[Number(digit[1])]) trackBody(trackRoster[Number(digit[1])]);
   if (e.code === "KeyR" && !e.ctrlKey && !e.metaKey) resetView();
 });
 addEventListener("keyup", (e) => keys.delete(e.code));
 addEventListener("blur", () => keys.clear());
 
 function resetView() {
-  following = false;
+  stopTracking();
   controls.target.set(0, 0, 0);
   camera.position.set(0, 22, 85);
 }
@@ -527,10 +605,29 @@ function animate() {
   }
   fly(dt);
   fx.update(dt);
-  if (following && visuals.has(selected)) {
-    const p = visuals.get(selected).group.position;
-    followOffset.subVectors(camera.position, controls.target);
-    controls.target.copy(p); camera.position.copy(p).add(followOffset);
+  if (tracked) {
+    const v = visuals.get(tracked);
+    if (!v) stopTracking();
+    else if (trackArriving) {
+      // glide in: ease the camera towards a spot a few body-widths away, keeping the current viewing angle.
+      // Carry the camera along with the body's own motion first, or a fast planet would outrun the glide.
+      const p = v.group.position, k = 1 - Math.exp(-dt * 2.6);
+      if (_trackLast.lengthSq()) { _trackMove.subVectors(p, _trackLast); camera.position.add(_trackMove); controls.target.add(_trackMove); }
+      _trackLast.copy(p);
+      _trackDir.subVectors(camera.position, p);
+      if (_trackDir.lengthSq() < 1e-8) _trackDir.set(0, 0.35, 1);
+      _trackDir.normalize();
+      if (_trackDir.y < 0.15) _trackDir.y = 0.15; // look slightly down on it, so the orbit plane is visible
+      _trackWant.copy(p).addScaledVector(_trackDir.normalize(), trackDist);
+      controls.target.lerp(p, Math.min(1, k * 1.6));
+      camera.position.lerp(_trackWant, k);
+      if (camera.position.distanceTo(_trackWant) < trackDist * 0.04 && controls.target.distanceTo(p) < trackDist * 0.02) trackArriving = false;
+    } else {
+      // stay with it: keep whatever angle/zoom the user picked with the mouse, move along with the body
+      const p = v.group.position;
+      followOffset.subVectors(camera.position, controls.target);
+      controls.target.copy(p); camera.position.copy(p).add(followOffset);
+    }
   }
   controls.update();
   sky.update(camera, clock.elapsedTime);
@@ -554,8 +651,8 @@ renderer.domElement.addEventListener("pointerup", (e) => {
 });
 
 function selectBody(name) {
-  selected = name; following = false;
-  $("btn-follow").textContent = "Follow";
+  selected = name;
+  $("btn-follow").textContent = tracked && tracked === name ? "Stop tracking" : "Track";
   $("inspector").classList.toggle("hidden", !name);
   if (name) { $("sel-mass").value = +(visuals.get(name).body.mass / EARTH_MASS).toPrecision(5); updateInspector(); }
 }
@@ -659,8 +756,17 @@ $("btn-launch").onclick = () => {
   send({ type: "launch", target: selected, travelDays: Number($("launch-days").value), radiusKm: Number($("launch-size").value) });
 };
 $("btn-play").onclick = () => send({ type: state.running ? "pause" : "play" });
-$("btn-load").onclick = () => { state.preset = $("preset").value; send({ type: "load", preset: state.preset }); clearTrails(); };
-$("btn-reset").onclick = () => { send({ type: "load", preset: state.preset }); clearTrails(); };
+// the asteroid scenario is about Earth, so the camera goes there by itself
+const AUTO_TRACK = { "asteroid-impact": "Earth", "small-black-hole": "Earth" };
+function loadPreset(preset) {
+  state.preset = preset;
+  send({ type: "load", preset });
+  clearTrails();
+  pendingTrack = AUTO_TRACK[preset] || null;
+  if (!pendingTrack && tracked) stopTracking();
+}
+$("btn-load").onclick = () => loadPreset($("preset").value);
+$("btn-reset").onclick = () => loadPreset(state.preset);
 function clearTrails() { for (const v of visuals.values()) v.count = 0; }
 
 function addBody({ type, name, massEarths, dist, angleDeg = 0, orbit = 1 }) {
@@ -695,7 +801,7 @@ $("sel-mass").addEventListener("change", () => {
   if (m > 0) send({ type: "update", name: selected, changes: { mass: m * EARTH_MASS } });
 });
 $("btn-remove").onclick = () => { send({ type: "remove", name: selected }); selectBody(null); };
-$("btn-follow").onclick = () => { following = !following; $("btn-follow").textContent = following ? "Stop following" : "Follow"; };
+$("btn-follow").onclick = () => (tracked === selected ? stopTracking() : trackBody(selected));
 $("btn-close-sel").onclick = () => selectBody(null);
 
 // ------------------------------------------------------------------ scenarios
@@ -830,7 +936,7 @@ const ORBITS = { circular: 1, falling: 0.7, escaping: 1.3, drop: 0, backwards: -
 function applyAgentAction(a) {
   const body = (n) => lastBodies.find((b) => b.name === findName(n));
   switch (a.action) {
-    case "load_scenario": state.preset = a.preset; $("preset").value = a.preset; send({ type: "load", preset: a.preset }); clearTrails(); break;
+    case "load_scenario": $("preset").value = a.preset; loadPreset(a.preset); break;
     case "change_mass": { const b = body(a.name); if (b) send({ type: "update", name: b.name, changes: { mass: b.mass * a.factor } }); break; }
     case "change_velocity": { const b = body(a.name); if (b) send({ type: "update", name: b.name, changes: { velocityScale: a.factor || 1e-9 } }); break; }
     case "remove_body": { const b = body(a.name); if (b) send({ type: "remove", name: b.name }); break; }
@@ -838,6 +944,7 @@ function applyAgentAction(a) {
       orbit: ORBITS[a.orbit] ?? 1 }); break;
     case "launch_asteroid": { const b = body(a.target); if (b) send({ type: "launch", target: b.name, radiusKm: a.radius_km || 60, travelDays: a.travel_days || 40 }); break; }
     case "set_speed": send({ type: "speed", daysPerSecond: a.days_per_second }); break;
+    case "track_body": { const b = body(a.name); if (b) trackBody(b.name); break; }
     case "play": send({ type: "play" }); break;
     case "pause": send({ type: "pause" }); break;
   }

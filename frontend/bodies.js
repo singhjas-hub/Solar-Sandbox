@@ -18,6 +18,37 @@ function loadTexture(file, onLoad, color = true) {
   cache.get(file).then((t) => t && onLoad(t));
 }
 
+// Lava cracks for a devastated planet, drawn once on a canvas (no image download needed)
+let lavaTexture = null;
+function getLavaTexture() {
+  if (lavaTexture) return lavaTexture;
+  const c = document.createElement("canvas"); c.width = 1024; c.height = 512;
+  const g = c.getContext("2d");
+  g.fillStyle = "#000"; g.fillRect(0, 0, c.width, c.height);
+  // big glowing magma seas
+  for (let i = 0; i < 40; i++) {
+    const x = Math.random() * c.width, y = 60 + Math.random() * (c.height - 120), r = 20 + Math.random() * 90;
+    const grad = g.createRadialGradient(x, y, 0, x, y, r);
+    grad.addColorStop(0, "rgba(255,190,90,0.9)"); grad.addColorStop(0.5, "rgba(255,90,20,0.45)"); grad.addColorStop(1, "rgba(120,20,0,0)");
+    g.fillStyle = grad; g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+  }
+  // a network of thin cracks
+  g.lineCap = "round";
+  for (let i = 0; i < 220; i++) {
+    let x = Math.random() * c.width, y = Math.random() * c.height, a = Math.random() * Math.PI * 2;
+    g.strokeStyle = `rgba(255,${120 + Math.random() * 100},40,${0.5 + Math.random() * 0.5})`;
+    g.lineWidth = 0.6 + Math.random() * 2.2;
+    g.beginPath(); g.moveTo(x, y);
+    for (let k = 0; k < 8 + Math.random() * 14; k++) {
+      a += (Math.random() - 0.5) * 1.2; x += Math.cos(a) * 14; y += Math.sin(a) * 9; g.lineTo(x, y);
+    }
+    g.stroke();
+  }
+  lavaTexture = new THREE.CanvasTexture(c);
+  lavaTexture.colorSpace = THREE.SRGBColorSpace;
+  return lavaTexture;
+}
+
 // tilt = axial tilt (deg), day = rotation period in Earth days (negative = spins backwards)
 const CATALOG = {
   Sun: { map: "2k_sun.jpg", tilt: 7.25, day: 25.4 },
@@ -257,8 +288,9 @@ export function buildBodyModel(body) {
 
   const spinners = [{ obj: mesh, rate: spec.day ? (2 * Math.PI / 24) / spec.day : 0 }];
 
+  let cloudMat = null, atmoMat = null;
   if (spec.clouds) {
-    const cloudMat = new THREE.MeshStandardMaterial({ color: 0xffffff, transparent: true, opacity: 0.9, depthWrite: false, roughness: 1 });
+    cloudMat = new THREE.MeshStandardMaterial({ color: 0xffffff, transparent: true, opacity: 0.9, depthWrite: false, roughness: 1 });
     const clouds = new THREE.Mesh(new THREE.SphereGeometry(1.012, 64, 32), cloudMat);
     clouds.visible = false;
     loadTexture(spec.clouds, (t) => { cloudMat.alphaMap = t; cloudMat.needsUpdate = true; clouds.visible = true; }, false);
@@ -266,7 +298,8 @@ export function buildBodyModel(body) {
     spinners.push({ obj: clouds, rate: spinners[0].rate * 1.15 });
   }
   if (spec.atmosphere && !isStar) {
-    const atmo = new THREE.Mesh(new THREE.SphereGeometry(1.08, 48, 24), atmosphereMaterial(spec.atmosphere, spec.atmosphereStrength));
+    atmoMat = atmosphereMaterial(spec.atmosphere, spec.atmosphereStrength);
+    const atmo = new THREE.Mesh(new THREE.SphereGeometry(1.08, 48, 24), atmoMat);
     tiltGroup.add(atmo);
   }
   if (spec.ring) {
@@ -298,9 +331,43 @@ export function buildBodyModel(body) {
     root.userData.tail = tail;
   }
 
+  // After a planet-killing impact: molten surface that slowly cools to dark crust with glowing cracks,
+  // a thick ash cloud instead of white clouds, and a dusky red haze instead of a blue sky.
+  let scorch = null;
+  function devastate(level) {
+    if (isStar || isHole || !material.isMeshStandardMaterial) return;
+    if (!scorch) {
+      scorch = { heat: 0, level: 0 };
+      material.emissiveMap = getLavaTexture();
+      material.emissive = new THREE.Color(0xff5a14);
+      material.needsUpdate = true;
+      if (!cloudMat) { // planets without clouds get an ash layer too
+        cloudMat = new THREE.MeshStandardMaterial({ color: 0x4a443e, transparent: true, opacity: 0, depthWrite: false, roughness: 1 });
+        const ash = new THREE.Mesh(new THREE.SphereGeometry(1.015, 48, 24), cloudMat);
+        loadTexture("2k_earth_clouds.jpg", (t) => { cloudMat.alphaMap = t; cloudMat.needsUpdate = true; }, false);
+        tiltGroup.add(ash);
+        spinners.push({ obj: ash, rate: spinners[0].rate * 1.4 });
+      }
+    }
+    scorch.level = Math.max(scorch.level, level);
+    scorch.heat = 1;
+  }
   return {
-    root, stretch, mesh, tiltGroup,
-    update(dt) { for (const s of spinners) s.obj.rotation.y += s.rate * dt; },
+    root, stretch, mesh, tiltGroup, devastate,
+    get devastated() { return !!scorch; },
+    update(dt) {
+      for (const s of spinners) s.obj.rotation.y += s.rate * dt;
+      if (scorch) {
+        // glowing hot right after the impact, cooling over ~40 s to a permanent dull glow in the cracks
+        scorch.heat = Math.max(0.18, scorch.heat - dt / 40);
+        const L = scorch.level, h = scorch.heat;
+        material.emissiveIntensity = (0.6 + 2.4 * h) * L;
+        const crust = 1 - 0.75 * L;                                   // the surface darkens to scorched rock
+        material.color.setRGB(crust, crust * 0.86, crust * 0.78);
+        if (cloudMat) { cloudMat.color.setRGB(0.32 + 0.25 * h, 0.27 + 0.1 * h, 0.23); cloudMat.opacity = Math.min(0.97, 0.55 + 0.45 * L); }
+        if (atmoMat) atmoMat.uniforms.glowColor.value.setRGB(1, 0.42 - 0.12 * L, 0.18);
+      }
+    },
     dispose() {
       root.traverse((o) => { if (o.geometry) o.geometry.dispose(); if (o.material && !o.material.map) o.material.dispose(); });
     },

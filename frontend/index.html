@@ -74,6 +74,12 @@
       <label class="check"><input id="labels" type="checkbox" checked> Show names</label>
     </details>
 
+    <details class="sec" open>
+      <summary>Track a planet</summary>
+      <p class="muted small">The camera flies to it and stays with it. Keys <kbd>0</kbd>-<kbd>9</kbd> pick from this list, <kbd>Esc</kbd> lets go.</p>
+      <div id="track-list" class="chips"></div>
+    </details>
+
     <details class="sec">
       <summary>Sky &amp; view</summary>
       <label class="check"><input id="sky-milkyway" type="checkbox" checked> Milky Way</label>
@@ -143,7 +149,7 @@
       <button data-vel="1.2" class="secondary">Speed up</button>
     </div>
     <div class="row">
-      <button id="btn-follow" class="secondary">Follow</button>
+      <button id="btn-follow" class="secondary">Track</button>
       <button id="btn-remove" class="danger">Delete</button>
     </div>
     <h3>Hit it with an asteroid</h3>
