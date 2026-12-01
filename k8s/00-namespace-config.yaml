@@ -37,4 +37,6 @@ data:
   STATS_PODS_HOST: stats-pods
   REALTIME_PODS_HOST: realtime-pods
   AGENT_URL: http://agent:8000
+  LOG_COLLECTOR_URL: http://stats:8000
+  LOG_LEVEL: info
   AGENT_PODS_HOST: agent-pods

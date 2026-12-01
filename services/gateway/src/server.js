@@ -1,3 +1,4 @@
+process.env.SERVICE_NAME = process.env.SERVICE_NAME || "gateway"; // used by the logger
 // API gateway: the only service exposed to the internet.
 //  * serves the 3D frontend
 //  * handles register / login and checks the JWT on every /api request (access control)
@@ -5,6 +6,7 @@
 //  * forwards requests to the internal services with a shared internal token
 //  * records every call (endpoint, status, latency, user) as a usage event -> Kafka -> stats
 const http = require("http");
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { URL } = require("url");
@@ -13,6 +15,7 @@ const dns = require("dns").promises;
 const auth = require("./auth");
 const events = require("./events");
 const metrics = require("./metrics")("gateway");
+const log = require("./logger");
 
 const PORT = Number(process.env.PORT || 8080);
 const INTERNAL_TOKEN = process.env.INTERNAL_TOKEN || "";
@@ -47,6 +50,7 @@ const ROUTES = [
   { method: "GET", path: "/api/admin/stats", auth: "admin", upstream: "stats", to: "/stats" },
   { method: "GET", path: "/api/admin/usage", auth: "admin", upstream: "stats", to: "/usage/recent" },
   { method: "GET", path: "/api/admin/events", auth: "admin", upstream: "stats", to: "/events" },
+  { method: "GET", path: "/api/admin/logs", auth: "admin", upstream: "stats", to: "/logs" },
   { method: "GET", path: "/api/admin/sessions", auth: "admin", upstream: "realtime", to: "/sessions" },
   { method: "GET", path: "/api/admin/health", auth: "admin", handler: servicesHealth },
   { method: "GET", path: "/api/admin/chaos", auth: "admin", handler: chaosStatus },
@@ -109,6 +113,7 @@ async function register(req, res) {
   if (typeof password !== "string" || password.length < 6) return send(res, 400, { error: "password must be at least 6 characters" });
   const user = await auth.users.create(username, auth.hashPassword(password), "user");
   if (!user) return send(res, 409, { error: "username already taken" });
+  log.info(`new account: ${user.username}`, { request_id: req.rid, user: user.username, event: "register" });
   send(res, 201, { token: auth.signJwt({ sub: user.username, role: user.role }), username: user.username, role: user.role });
 }
 
@@ -117,8 +122,12 @@ async function login(req, res) {
   try { body = await readJson(req); } catch { return send(res, 400, { error: "body must be JSON" }); }
   const user = await auth.users.get(body.username || "");
   if (!user || !auth.checkPassword(String(body.password || ""), user.password_hash)) {
+    // log who tried (never the password), so repeated failures stand out
+    log.warn(`failed login for "${String(body.username || "").slice(0, 40)}"`, { request_id: req.rid, event: "login-failed",
+      ip: req.socket.remoteAddress });
     return send(res, 401, { error: "wrong username or password" });
   }
+  log.info(`login: ${user.username}`, { request_id: req.rid, user: user.username, event: "login" });
   send(res, 200, { token: auth.signJwt({ sub: user.username, role: user.role }), username: user.username, role: user.role });
 }
 
@@ -191,6 +200,7 @@ async function chaosSet(req, res) {
   let urls = await replicas(service);
   if (scope === "one") urls = urls.slice(0, 1);
   const results = await Promise.all(urls.map((u) => internalCall("POST", `${u}/chaos`, { mode, latency_ms })));
+  log.warn(`outage demo: ${req.user.sub} set ${service} to ${mode} (${scope})`, { request_id: req.rid, user: req.user.sub, event: "chaos", service, mode, scope });
   events.publish("sim-events", { type: "chaos", service, mode, scope, replicas: urls.length, user: req.user.sub, ts: Date.now() });
   send(res, 200, { service, mode, scope, affected: results.filter((r) => r.status === 200).length, replicas: urls.length });
 }
@@ -204,6 +214,7 @@ function proxy(req, res, route, params, url) {
     "x-internal-token": INTERNAL_TOKEN,
     "x-user-id": req.user.sub,
     "x-user-role": req.user.role,
+    "x-request-id": req.rid,
   };
   if (req.headers["content-length"]) headers["content-length"] = req.headers["content-length"];
   const preq = http.request(up, { method: req.method, headers, timeout: 30000 }, (pres) => {
@@ -239,18 +250,32 @@ function serveStatic(res, pathname) {
 // ------------------------------------------------------------------ server
 function recordUsage(req, endpoint, status, startNs, service) {
   const seconds = Number(process.hrtime.bigint() - startNs) / 1e9;
+  const ms = Math.round(seconds * 1e6) / 1000;
   metrics.observe(req.method, endpoint, status, seconds);
   events.publish("usage-events", {
-    ts: Date.now(), method: req.method, endpoint, service, status,
-    latency_ms: Math.round(seconds * 1e6) / 1000, user: req.user ? req.user.sub : null,
-    gateway: process.env.HOSTNAME || "local",
+    ts: Date.now(), method: req.method, endpoint, service, status, latency_ms: ms,
+    user: req.user ? req.user.sub : null, gateway: process.env.HOSTNAME || "local", request_id: req.rid,
   });
+  // access log: one line per API call, linked to the services it reached by its request id
+  const quiet = endpoint === "GET /api/admin/logs"; // the Logs viewer polls every 2 s: don't let it flood its own view
+  const level = status >= 500 ? "error" : status >= 400 ? "warn" : quiet ? "debug" : "info";
+  log[level](`${endpoint} -> ${status} (${ms} ms)`, { request_id: req.rid, method: req.method, path: req.url.split("?")[0],
+    status, ms, user: req.user ? req.user.sub : null, upstream: service });
+}
+
+// every request gets an id (or keeps the caller's), returned in the X-Request-Id header and passed to
+// every service it reaches, so one request can be followed through all the logs
+function requestId(req) {
+  const given = req.headers["x-request-id"];
+  return typeof given === "string" && /^[\w.-]{1,64}$/.test(given) ? given : crypto.randomUUID().slice(0, 13);
 }
 
 const server = http.createServer(async (req, res) => {
   const start = process.hrtime.bigint();
   const url = new URL(req.url, "http://x");
   const pathname = url.pathname;
+  req.rid = requestId(req);
+  res.setHeader("x-request-id", req.rid);
 
   if (pathname === "/health") return send(res, 200, { status: "ok", service: "gateway" });
   if (pathname === "/metrics") return send(res, 200, metrics.render());
@@ -273,8 +298,8 @@ const server = http.createServer(async (req, res) => {
     if (route.handler) await route.handler(req, res, params);
     else proxy(req, res, route, params, url);
   } catch (e) {
-    console.error(e);
-    if (!res.headersSent) send(res, 500, { error: "internal error" });
+    log.error(`unhandled error: ${e.message}`, { request_id: req.rid, path: pathname, stack: String(e.stack).slice(0, 2000) });
+    if (!res.headersSent) send(res, 500, { error: "internal error", request_id: req.rid });
   }
 });
 
@@ -282,6 +307,7 @@ const server = http.createServer(async (req, res) => {
 server.on("upgrade", (req, socket, head) => {
   const start = process.hrtime.bigint();
   const url = new URL(req.url, "http://x");
+  req.rid = requestId(req);
   const user = url.pathname === STREAM_PATH ? auth.verifyJwt(url.searchParams.get("token")) : null;
   const endpoint = `WS ${STREAM_PATH}`;
   if (!user) {
@@ -290,7 +316,8 @@ server.on("upgrade", (req, socket, head) => {
   }
   req.user = user;
   const up = new URL("/stream", UPSTREAMS.realtime);
-  const headers = { ...req.headers, host: up.host, "x-internal-token": INTERNAL_TOKEN, "x-user-id": user.sub, "x-user-role": user.role };
+  const headers = { ...req.headers, host: up.host, "x-internal-token": INTERNAL_TOKEN, "x-user-id": user.sub, "x-user-role": user.role,
+    "x-request-id": req.rid };
   const preq = http.request(up, { method: "GET", headers });
   preq.on("upgrade", (pres, psocket, phead) => {
     let raw = `HTTP/1.1 101 Switching Protocols\r\n`;
@@ -309,7 +336,7 @@ server.on("upgrade", (req, socket, head) => {
 
 events.init("gateway");
 auth.initUsers().then(() => {
-  server.listen(PORT, () => console.log(`gateway listening on :${PORT} (events: ${events.mode()})`));
-}).catch((e) => { console.error(e); process.exit(1); });
+  server.listen(PORT, () => log.info(`gateway listening on :${PORT}`, { events: events.mode() }));
+}).catch((e) => { log.error(`gateway failed to start: ${e.message}`); setTimeout(() => process.exit(1), 200); });
 
 module.exports = server;

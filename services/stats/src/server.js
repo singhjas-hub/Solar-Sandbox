@@ -1,9 +1,46 @@
+process.env.SERVICE_NAME = process.env.SERVICE_NAME || "stats"; // used by the logger
 // Stats service: consumes usage events (from the gateway) and simulation events
 // (from the realtime service) off Kafka and serves the admin statistics.
 const http = require("http");
 const { URL } = require("url");
 const metrics = require("./metrics")("stats");
 const chaos = require("./chaos");
+const log = require("./logger");
+
+// ------------------------------------------------------------------ central log store
+// Every service ships its structured logs here (POST /logs/ingest). The newest MAX_LOGS are kept in
+// memory and searchable by admins through GET /api/admin/logs.
+const MAX_LOGS = Number(process.env.MAX_LOGS || 5000);
+const LEVEL_RANK = { debug: 10, info: 20, warn: 30, error: 40 };
+const logs = [];
+const logCounts = {}; // service -> level -> count (since start)
+function storeLog(e) {
+  if (!e || typeof e !== "object") return;
+  const entry = { ts: String(e.ts || new Date().toISOString()), level: LEVEL_RANK[e.level] ? e.level : "info",
+    service: String(e.service || "unknown").slice(0, 40), msg: String(e.msg || "").slice(0, 1000), ...e };
+  logs.push(entry);
+  if (logs.length > MAX_LOGS) logs.splice(0, logs.length - MAX_LOGS);
+  const c = (logCounts[entry.service] ||= { debug: 0, info: 0, warn: 0, error: 0 });
+  c[entry.level]++;
+}
+log.setLocalSink(storeLog); // the collector's own logs go straight into the store
+
+function queryLogs(params) {
+  const service = params.get("service"), q = (params.get("q") || "").toLowerCase(), rid = params.get("request_id");
+  const minLevel = LEVEL_RANK[params.get("level")] || 0, since = params.get("since");
+  const limit = Math.min(Number(params.get("limit") || 200), 1000);
+  const out = [];
+  for (let i = logs.length - 1; i >= 0 && out.length < limit; i--) { // newest first
+    const e = logs[i];
+    if (service && e.service !== service) continue;
+    if (LEVEL_RANK[e.level] < minLevel) continue;
+    if (rid && !(e.request_id && String(e.request_id).startsWith(rid))) continue;
+    if (since && e.ts <= since) continue;
+    if (q && !JSON.stringify(e).toLowerCase().includes(q)) continue;
+    out.push(e);
+  }
+  return { count: out.length, stored: logs.length, max: MAX_LOGS, counts: logCounts, logs: out };
+}
 
 const PORT = Number(process.env.PORT || 8103);
 const INTERNAL_TOKEN = process.env.INTERNAL_TOKEN || "";
@@ -81,6 +118,14 @@ const server = http.createServer((req, res) => {
   if (url.pathname === "/metrics") return send(res, 200, metrics.render());
   if (INTERNAL_TOKEN && req.headers["x-internal-token"] !== INTERNAL_TOKEN) return send(res, 403, { error: "forbidden: internal token required" });
 
+  if (req.method === "POST" && url.pathname === "/logs/ingest") { // structured logs from every service
+    let d = ""; req.on("data", (c) => { d += c; if (d.length > 2e6) req.destroy(); });
+    req.on("end", () => {
+      try { const m = JSON.parse(d); (m.logs || []).slice(0, 2000).forEach(storeLog); send(res, 202, { ok: true }); }
+      catch { send(res, 400, { error: "bad json" }); }
+    });
+    return;
+  }
   if (req.method === "POST" && url.pathname === "/ingest") { // HTTP fallback when Kafka isn't running
     let d = ""; req.on("data", (c) => (d += c));
     req.on("end", () => { try { const m = JSON.parse(d); ingest(m.topic, m.event); send(res, 202, { ok: true }); } catch { send(res, 400, { error: "bad json" }); } });
@@ -92,6 +137,7 @@ const server = http.createServer((req, res) => {
   if (req.method === "GET" && url.pathname === "/stats") return chaos.delay().then(() => send(res, 200, summary()));
   if (req.method === "GET" && url.pathname === "/usage/recent") return send(res, 200, { usage: recentUsage.slice(-limit).reverse() });
   if (req.method === "GET" && url.pathname === "/events") return send(res, 200, { events: simEvents.slice(-limit).reverse() });
+  if (req.method === "GET" && url.pathname === "/logs") return send(res, 200, queryLogs(url.searchParams));
   send(res, 404, { error: "no such endpoint" });
 });
 
@@ -114,11 +160,11 @@ async function startKafka() {
   await consumer.run({ eachMessage: async ({ topic, message }) => {
     try { ingest(topic, JSON.parse(message.value.toString())); } catch { /* skip bad message */ }
   } });
-  console.log("stats consuming from Kafka", BROKERS);
+  log.info("stats consuming from Kafka", { brokers: BROKERS });
 }
 
-server.listen(PORT, () => console.log(`stats listening on :${PORT}`));
+server.listen(PORT, () => log.info(`stats listening on :${PORT}`));
 if (BROKERS.length) {
-  const retry = () => startKafka().catch((e) => { console.error("Kafka not ready:", e.message); setTimeout(retry, 5000); });
+  const retry = () => startKafka().catch((e) => { log.warn(`Kafka not ready: ${e.message}`); setTimeout(retry, 5000); });
   retry();
 }

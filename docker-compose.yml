@@ -4,6 +4,8 @@
 x-common-env: &common-env
   INTERNAL_TOKEN: ${INTERNAL_TOKEN:-change-this-internal-token}
   KAFKA_BROKERS: kafka:9092
+  LOG_COLLECTOR_URL: http://stats:8000   # every service ships its structured logs to the stats service
+  LOG_LEVEL: ${LOG_LEVEL:-info}
 
 services:
   postgres:

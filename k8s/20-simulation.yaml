@@ -15,6 +15,10 @@ spec:
           imagePullPolicy: Always
           ports: [{ containerPort: 8000 }]
           env:
+            - name: LOG_COLLECTOR_URL
+              valueFrom: { configMapKeyRef: { name: solar-config, key: LOG_COLLECTOR_URL } }
+            - name: LOG_LEVEL
+              valueFrom: { configMapKeyRef: { name: solar-config, key: LOG_LEVEL } }
             - name: INTERNAL_TOKEN
               valueFrom: { secretKeyRef: { name: solar-secrets, key: INTERNAL_TOKEN } }
             - { name: WORKERS, value: "1" }
