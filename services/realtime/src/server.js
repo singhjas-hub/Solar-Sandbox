@@ -1,3 +1,4 @@
+process.env.SERVICE_NAME = process.env.SERVICE_NAME || "realtime"; // used by the logger
 // Realtime service: one live simulation session per WebSocket connection.
 // It keeps the session state (bodies, time, speed), asks the stateless simulation
 // service to advance it ~20 times a second, and streams the frames to the browser.
@@ -7,6 +8,7 @@ const { URL } = require("url");
 const { WebSocketServer } = require("ws");
 const events = require("./events");
 const chaos = require("./chaos");
+const log = require("./logger");
 const metrics = require("./metrics")("realtime");
 
 const PORT = Number(process.env.PORT || 8104);
@@ -20,12 +22,12 @@ const agent = new http.Agent({ keepAlive: true, maxSockets: 64 });
 const sessions = new Map();
 let nextId = 1;
 
-function callSimulation(method, path, body) {
+function callSimulation(method, path, body, rid) {
   return new Promise((resolve, reject) => {
     const data = body ? JSON.stringify(body) : null;
     const t = process.hrtime.bigint();
     const req = http.request(new URL(path, SIMULATION_URL), { method, agent, timeout: 10000, headers: {
-      "content-type": "application/json", "x-internal-token": INTERNAL_TOKEN,
+      "content-type": "application/json", "x-internal-token": INTERNAL_TOKEN, ...(rid ? { "x-request-id": rid } : {}),
       ...(data ? { "content-length": Buffer.byteLength(data) } : {}) } }, (res) => {
       let d = ""; res.on("data", (c) => (d += c));
       res.on("end", () => {
@@ -44,11 +46,12 @@ function callSimulation(method, path, body) {
 
 // Try twice: with several simulation replicas, a retry usually lands on a healthy one,
 // so one replica going down is invisible to users.
-async function callSimulationWithRetry(method, path, body) {
-  try { return await callSimulation(method, path, body); }
+async function callSimulationWithRetry(method, path, body, rid) {
+  try { return await callSimulation(method, path, body, rid); }
   catch (first) {
+    log.debug(`simulation call failed, retrying: ${first.message}`, { request_id: rid, path });
     await new Promise((r) => setTimeout(r, 50));
-    return callSimulation(method, path, body);
+    return callSimulation(method, path, body, rid);
   }
 }
 
@@ -90,12 +93,13 @@ function cleanBody(b) {
 async function handleCommand(session, msg) {
   switch (msg.type) {
     case "load": {
-      const preset = msg.preset ? await callSimulationWithRetry("GET", `/presets/${encodeURIComponent(msg.preset)}`) : null;
+      const preset = msg.preset ? await callSimulationWithRetry("GET", `/presets/${encodeURIComponent(msg.preset)}`, null, session.rid) : null;
       const bodies = preset ? preset.bodies : msg.bodies;
       if (!Array.isArray(bodies) || !bodies.length) throw new Error("nothing to load");
       if (preset && preset.speed) session.daysPerSecond = preset.speed; // e.g. slow motion for the supermassive black hole
       session.bodies = bodies.map(cleanBody); session.t = 0; session.trailReset = true;
       session.epoch++; // any frame still being computed belongs to the old scenario: drop it
+      log.info(`loaded ${msg.preset || "custom scenario"} (${bodies.length} bodies)`, { request_id: session.rid, user: session.user, event: "load" });
       emit(session, { type: "loaded", source: msg.preset || "custom", bodies: bodies.length });
       break;
     }
@@ -144,7 +148,8 @@ async function handleCommand(session, msg) {
         const travel = Math.max(5, Math.min(400, Number(msg.travelDays) || 40));
         const speed = Math.max(1, Math.min(80, Number(msg.speedKms) || 20)) * 86400 / 1.495978707e8; // km/s -> AU/day
         const r = await callSimulationWithRetry("POST", "/aim", { bodies: session.bodies, target: msg.target, travel_days: travel, speed,
-          impactor: { name, type: "asteroid", mass: massMsun, radius: radiusKm, color: "#c9b8a0", x: 0, y: 0 } });
+          impactor: { name, type: "asteroid", mass: massMsun, radius: radiusKm, color: "#c9b8a0", x: 0, y: 0 } }, session.rid);
+        log.info(`${session.user} launched a ${radiusKm} km asteroid at ${msg.target}`, { request_id: session.rid, user: session.user, event: "launch", travel_days: travel });
         session.bodies = [...session.bodies, cleanBody(r.body)];
         emit(session, { type: "launched", name, target: msg.target, impact_in_days: travel, radius_km: radiusKm });
       } finally { session.inFlight = false; }
@@ -172,7 +177,7 @@ async function tick(session) {
     await chaos.delay();
     const payload = session.collisionMode === "visible" ? sent.map((b) => ({ ...b, hit_radius: visibleHitRadius(b) })) : sent;
     const r = await callSimulationWithRetry("POST", "/step", { bodies: payload, dt: daysPerFrame / steps, steps,
-      collisions: session.collisionMode !== "off", effects: session.collisionMode !== "off" });
+      collisions: session.collisionMode !== "off", effects: session.collisionMode !== "off" }, `${session.rid}-f${++session.frames}`);
     r.bodies = prunePieces(r.bodies);
     if (session.epoch !== epoch) return; // a new scenario was loaded meanwhile
     // bodies added/changed while this frame was computing are kept
@@ -181,6 +186,7 @@ async function tick(session) {
     session.t += r.elapsed_days;
     for (const ev of r.events) if (!quiet(ev)) emit(session, ev); // the browser still gets every event in the frame
     if (!session.physicsOk) { // simulation came back: tell the browser once
+      log.info(`physics service back after ${Date.now() - session.physicsDownSince} ms`, { request_id: session.rid, event: "recovered" });
       send(session.ws, { type: "status", service: "simulation", ok: true, down_ms: Date.now() - session.physicsDownSince });
       session.physicsOk = true;
     }
@@ -188,6 +194,7 @@ async function tick(session) {
   } catch (e) {
     if (session.physicsOk) { // tell the browser once, not 20 times a second
       session.physicsOk = false; session.physicsDownSince = Date.now();
+      log.error(`physics service unavailable: ${e.message}`, { request_id: session.rid, event: "outage" });
       send(session.ws, { type: "status", service: "simulation", ok: false, error: e.message });
       emit(session, { type: "service-outage", service: "simulation", error: e.message });
     }
@@ -244,7 +251,10 @@ server.on("upgrade", (req, socket, head) => {
     const session = { id: `${process.env.HOSTNAME || "local"}-${nextId++}`, user: req.headers["x-user-id"], ws,
       bodies: [], t: 0, running: false, daysPerSecond: 30, collisionMode: "visible", inFlight: false, started: Date.now(),
       physicsOk: true, physicsDownSince: 0, epoch: 0 };
+    session.rid = req.headers["x-request-id"] || `ws-${session.id}`; // ties this session's logs together
+    session.frames = 0;
     sessions.set(session.id, session);
+    log.info(`live session opened for ${session.user}`, { request_id: session.rid, user: session.user, event: "session-open", sessions: sessions.size });
     session.timer = setInterval(() => tick(session), 1000 / FPS);
     send(ws, { type: "hello", session: session.id, fps: FPS });
     // commands run strictly one after another (a "load" must finish before the next edit applies)
@@ -252,9 +262,16 @@ server.on("upgrade", (req, socket, head) => {
     ws.on("message", (raw) => {
       let msg;
       try { msg = JSON.parse(raw); } catch { return send(ws, { type: "error", error: "messages must be JSON" }); }
-      queue = queue.then(() => handleCommand(session, msg)).catch((e) => send(ws, { type: "error", error: e.message }));
+      queue = queue.then(() => handleCommand(session, msg)).catch((e) => {
+        log.warn(`command "${msg.type}" failed: ${e.message}`, { request_id: session.rid, user: session.user });
+        send(ws, { type: "error", error: e.message });
+      });
     });
-    ws.on("close", () => { clearInterval(session.timer); sessions.delete(session.id); });
+    ws.on("close", () => {
+      clearInterval(session.timer); sessions.delete(session.id);
+      log.info(`live session closed for ${session.user}`, { request_id: session.rid, user: session.user, event: "session-close",
+        minutes: +((Date.now() - session.started) / 60000).toFixed(1), frames: session.frames });
+    });
   });
 });
 
@@ -264,4 +281,4 @@ chaos.onChange((mode) => {
 });
 
 events.init("realtime");
-server.listen(PORT, () => console.log(`realtime listening on :${PORT} (events: ${events.mode()})`));
+server.listen(PORT, () => log.info(`realtime listening on :${PORT}`, { events: events.mode() }));

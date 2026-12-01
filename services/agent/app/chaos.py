@@ -28,6 +28,8 @@ async def chaos_endpoint(request: Request):
         if mode not in ("normal", "down", "slow"):
             return JSONResponse({"error": "mode must be normal, down or slow"}, status_code=400)
         STATE.update(mode=mode, latency_ms=int(body.get("latency_ms", 800 if mode == "slow" else 0)), since=time.time())
+        from . import logger
+        logger.log("info" if mode == "normal" else "warn", f"outage demo: {SERVICE} set to {mode}", event="chaos", mode=mode)
     return JSONResponse({**STATE, "service": SERVICE, "pod": os.getenv("HOSTNAME", "local")})
 
 

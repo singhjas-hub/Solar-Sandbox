@@ -21,6 +21,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Route
 
+from . import logger as log
 from .chaos import apply_chaos, chaos_endpoint
 from .metrics import Metrics
 from .rules import parse
@@ -99,8 +100,20 @@ class Guard(BaseHTTPMiddleware):
             if INTERNAL_TOKEN and request.headers.get("x-internal-token") != INTERNAL_TOKEN:
                 return JSONResponse({"error": "forbidden: internal token required"}, status_code=403)
         outage = await apply_chaos(request.url.path)
-        response = outage or await call_next(request)
+        rid = request.headers.get("x-request-id")
+        try:
+            response = outage or await call_next(request)
+        except Exception as e:  # noqa: BLE001 - log the crash with its request id, answer 500
+            import traceback
+            log.error("unhandled error", request_id=rid, path=request.url.path, error=repr(e), trace=traceback.format_exc()[-2000:])
+            response = JSONResponse({"error": "internal error", "request_id": rid}, status_code=500)
         route = request.scope.get("route")
+        ms = round((time.perf_counter() - start) * 1000, 1)
+        quiet = request.url.path in ("/health", "/metrics")
+        level = "error" if response.status_code >= 500 else "warn" if response.status_code >= 400 else "debug" if quiet else "info"
+        log.log(level, f"{request.method} {getattr(route, 'path', request.url.path)} -> {response.status_code}", request_id=rid,
+                method=request.method, path=request.url.path, status=response.status_code, ms=ms, user=request.headers.get("x-user-id"),
+                **({"outage": True} if outage else {}))
         metrics.observe(request.method, getattr(route, "path", request.url.path), response.status_code, time.perf_counter() - start)
         return response
 
@@ -128,9 +141,12 @@ async def chat(request: Request):
         except Exception as e:  # noqa: BLE001 - any Bedrock problem: fall back, but say so
             reply, actions = parse(message, state)
             mode, note = "offline", f"Bedrock unavailable ({type(e).__name__}), used the offline parser"
+            log.warn("Bedrock call failed, used offline parser", request_id=request.headers.get("x-request-id"), error=repr(e)[:300])
     else:
         reply, actions = parse(message, state)
         mode = "offline"
+    log.info(f"agent: \"{message[:80]}\" -> {', '.join(a['action'] for a in actions) or 'answer'}", request_id=request.headers.get("x-request-id"),
+             user=request.headers.get("x-user-id"), mode=mode, actions=len(actions))
     return JSONResponse({"reply": reply, "actions": actions, "mode": mode, "note": note,
                          "ms": round((time.perf_counter() - t0) * 1000, 1)})
 

@@ -1,6 +1,7 @@
 // Event publisher: Kafka in Docker/Kubernetes, plain HTTP to the stats service when
 // KAFKA_BROKERS isn't set (handy for running a service on its own while developing).
 const http = require("http");
+const log = require("./logger");
 
 const BROKERS = (process.env.KAFKA_BROKERS || "").split(",").filter(Boolean);
 const STATS_URL = process.env.STATS_URL || "";
@@ -14,8 +15,8 @@ function connectKafka(clientId) {
   const kafka = new Kafka({ clientId, brokers: BROKERS, logLevel: logLevel.WARN,
     retry: { retries: 10, initialRetryTime: 500 } });
   producer = kafka.producer({ allowAutoTopicCreation: true });
-  ready = producer.connect().then(() => console.log(`[${clientId}] connected to Kafka ${BROKERS}`))
-    .catch((e) => { console.error("Kafka connect failed:", e.message); ready = null; });
+  ready = producer.connect().then(() => log.info("connected to Kafka", { brokers: BROKERS }))
+    .catch((e) => { log.error(`Kafka connect failed: ${e.message}`); ready = null; });
 }
 
 function postToStats(topic, event) {
@@ -34,7 +35,7 @@ module.exports = {
   publish(topic, event) {
     if (producer && ready) {
       ready.then(() => producer.send({ topic, messages: [{ value: JSON.stringify(event) }] }))
-        .catch((e) => console.error("Kafka publish failed:", e.message));
+        .catch((e) => log.warn(`Kafka publish failed: ${e.message}`, { topic }));
     } else {
       postToStats(topic, event);
     }

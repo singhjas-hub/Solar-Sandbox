@@ -16,6 +16,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Route
 
+from . import logger as log
 from .chaos import apply_chaos, chaos_endpoint
 from .metrics import Metrics
 from .models import AimRequest, StepRequest
@@ -35,8 +36,20 @@ class InternalAuth(BaseHTTPMiddleware):
             if request.headers.get("x-internal-token") != INTERNAL_TOKEN:
                 return JSONResponse({"error": "forbidden: internal token required"}, status_code=403)
         outage = await apply_chaos(request.url.path)
-        response = outage or await call_next(request)
+        rid = request.headers.get("x-request-id")
+        try:
+            response = outage or await call_next(request)
+        except Exception as e:  # noqa: BLE001 - log the crash with its request id, answer 500
+            import traceback
+            log.error("unhandled error", request_id=rid, path=request.url.path, error=repr(e), trace=traceback.format_exc()[-2000:])
+            response = JSONResponse({"error": "internal error", "request_id": rid}, status_code=500)
         route = request.scope.get("route")
+        ms = round((time.perf_counter() - start) * 1000, 1)
+        quiet = request.url.path in ("/health", "/metrics", "/step")  # one /step per frame: too chatty for info
+        level = "error" if response.status_code >= 500 else "warn" if response.status_code >= 400 else "debug" if quiet else "info"
+        log.log(level, f"{request.method} {getattr(route, 'path', request.url.path)} -> {response.status_code}", request_id=rid,
+                method=request.method, path=request.url.path, status=response.status_code, ms=ms, user=request.headers.get("x-user-id"),
+                **({"outage": True} if outage else {}))
         metrics.observe(request.method, getattr(route, "path", request.url.path),
                         response.status_code, time.perf_counter() - start)
         return response
@@ -80,6 +93,16 @@ async def step(request: Request):
     }
     if req.include_energy:
         out["energy"] = system.energy()
+    rid = request.headers.get("x-request-id")
+    if out["compute_ms"] > 250:
+        log.warn("slow physics step", request_id=rid, compute_ms=out["compute_ms"], bodies=len(req.bodies), steps=req.steps,
+                 substeps=system.substeps_used)
+    for e in events:
+        if e["type"] == "tidal-disruption":
+            log.info(f"{e['body']} spaghettified by {e['by']}", request_id=rid, event="tidal-disruption", fragments=e["fragments"])
+        elif e["type"] == "collision" and e.get("absorbed_type") not in ("fragment", "debris") and not e["absorbed"].startswith("Belt-"):
+            log.info(f"{e['absorbed']} hit {e['survivor']}", request_id=rid, event="collision", speed_kms=e["impact_speed_kms"],
+                     energy_mt=e["energy_megatons"], horizon=e.get("horizon", False))
     return JSONResponse(out)
 
 
@@ -96,6 +119,8 @@ async def aim(request: Request):
                             req.impactor.model_dump(exclude_none=True), req.travel_days, req.speed)
     except ValueError as e:
         return JSONResponse({"error": str(e)}, status_code=404)
+    log.info(f"aimed {req.impactor.name} at {req.target}", request_id=request.headers.get("x-request-id"),
+             travel_days=req.travel_days, speed_au_day=req.speed)
     return JSONResponse({"body": body, "impact_in_days": req.travel_days})
 
 

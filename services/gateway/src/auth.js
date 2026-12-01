@@ -1,5 +1,6 @@
 // Accounts, password hashing and JSON Web Tokens, using only Node's crypto module.
 const crypto = require("crypto");
+const log = require("./logger");
 
 const JWT_SECRET = process.env.JWT_SECRET || "dev-secret-change-me";
 const TOKEN_TTL_SECONDS = Number(process.env.TOKEN_TTL_SECONDS || 8 * 3600);
@@ -60,7 +61,7 @@ class PgUsers {
           username TEXT PRIMARY KEY, password_hash TEXT NOT NULL,
           role TEXT NOT NULL DEFAULT 'user', created_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
         return;
-      } catch (e) { console.log("waiting for database...", e.message); await new Promise((r) => setTimeout(r, 2000)); }
+      } catch (e) { log.warn(`waiting for database: ${e.message}`); await new Promise((r) => setTimeout(r, 2000)); }
     }
     throw new Error("database not reachable");
   }
@@ -83,7 +84,7 @@ async function initUsers() {
   const admin = process.env.ADMIN_USERNAME || "admin";
   if (!(await users.get(admin))) {
     await users.create(admin, hashPassword(process.env.ADMIN_PASSWORD || "admin123"), "admin");
-    console.log(`created admin account "${admin}"`);
+    log.info(`created admin account "${admin}"`, { event: "admin-created" });
   }
 }
 

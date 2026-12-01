@@ -16,7 +16,10 @@ function handle(req, res, internalToken, service) {
     if (!["normal", "down", "slow"].includes(mode)) return reply(400, { error: "mode must be normal, down or slow" });
     const before = state.mode;
     Object.assign(state, { mode, latency_ms: Number(body.latency_ms ?? (mode === "slow" ? 800 : 0)), since: Date.now() });
-    if (before !== mode) listeners.forEach((fn) => fn(mode, before));
+    if (before !== mode) {
+      require("./logger")[mode === "normal" ? "info" : "warn"](`outage demo: ${service} set to ${mode}`, { event: "chaos", mode });
+      listeners.forEach((fn) => fn(mode, before));
+    }
     reply(200, { ...state, service, pod: process.env.HOSTNAME || "local" });
   });
 }
