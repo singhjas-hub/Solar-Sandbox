@@ -40,6 +40,7 @@
     <span class="spacer"></span>
     <button id="btn-agent" class="secondary">Ask AI</button>
     <button id="btn-chaos" class="secondary hidden">Outage demo</button>
+    <button id="btn-logs" class="secondary hidden">Logs</button>
     <button id="btn-admin" class="secondary hidden">Admin stats</button>
     <span id="who" class="muted"></span>
     <button id="btn-logout" class="secondary">Log out</button>
@@ -215,6 +216,29 @@
   </div>
 
   <div id="banner" class="banner hidden"></div>
+  <!-- central logs (admin): structured logs from every service in one place -->
+  <div id="logs" class="overlay hidden">
+    <div class="card wide logs-card">
+      <div class="row between"><h2>Logs</h2>
+        <div class="row" style="gap:8px">
+          <label class="check"><input id="logs-live" type="checkbox" checked> Live</label>
+          <button id="btn-logs-close">Close</button>
+        </div>
+      </div>
+      <div class="row logs-filters">
+        <label>Service <select id="logs-service"><option value="">All services</option></select></label>
+        <label>Level <select id="logs-level"><option value="">All</option><option value="info">Info and above</option>
+          <option value="warn">Warnings and errors</option><option value="error">Errors only</option></select></label>
+        <label>Request ID <input id="logs-rid" placeholder="click an id below"></label>
+        <label>Search <input id="logs-q" placeholder="e.g. Earth, login, 503"></label>
+      </div>
+      <div id="logs-summary" class="muted small"></div>
+      <div class="logs-table-wrap"><table id="logs-table"><thead><tr>
+        <th>Time</th><th>Level</th><th>Service</th><th>Message</th><th>Request</th>
+      </tr></thead><tbody></tbody></table></div>
+    </div>
+  </div>
+
   <div id="toasts"></div>
   <p id="hint" class="hint hidden">WASD to fly · Q/E down/up · arrows to look · Shift faster · drag to rotate · scroll to zoom · click a body to inspect it</p>
   <p id="credits" class="credits">Textures: <a href="https://www.solarsystemscope.com/textures/" target="_blank" rel="noopener">Solar System Scope</a> (CC BY 4.0) · Star data: <a href="https://github.com/ofrohn/d3-celestial" target="_blank" rel="noopener">d3-celestial</a></p>

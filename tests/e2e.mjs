@@ -223,6 +223,31 @@ await chaos("realtime", "normal");
 const wsBack = await new Promise((resolve) => { const ws = new WebSocket(`${wsUrl}?token=${token}`); ws.onopen = () => { ws.close(); resolve(true); }; ws.onerror = () => resolve(false); });
 check("realtime restored -> live stream works again", wsBack);
 
+console.log("-- central logging");
+const traceId = `e2e-trace-${Date.now() % 100000}`;
+let resp = await fetch(BASE + "/api/scenarios", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}`, "x-request-id": traceId },
+  body: JSON.stringify({ name: "Logged scenario", bodies: [{ name: "Sun", mass: 1, x: 0, y: 0 }] }) });
+check("gateway returns the request id", resp.headers.get("x-request-id") === traceId);
+resp = await fetch(BASE + "/api/presets", { headers: { authorization: `Bearer ${token}` } });
+check("every response gets a request id", /^[\w.-]+$/.test(resp.headers.get("x-request-id") || ""));
+await api("POST", "/api/auth/login", { body: { username: user.username, password: "definitely-wrong" } });
+await new Promise((r) => setTimeout(r, 2500)); // logs are shipped to the collector in batches every second
+const adminT = (await api("POST", "/api/auth/login", { body: ADMIN })).data.token;
+check("normal users can't read logs", (await api("GET", "/api/admin/logs", { token })).status === 403);
+const traced = await api("GET", `/api/admin/logs?request_id=${traceId}`, { token: adminT });
+const tracedServices = new Set(traced.data.logs.map((e) => e.service));
+check("one request can be followed across services", tracedServices.has("gateway") && tracedServices.has("scenarios"), [...tracedServices].join(", "));
+const failedLogins = await api("GET", `/api/admin/logs?q=failed%20login&level=warn`, { token: adminT });
+check("failed logins are logged as warnings", failedLogins.data.logs.some((e) => e.level === "warn" && e.msg.includes(user.username)));
+const errorsOnly = await api("GET", "/api/admin/logs?level=error&limit=500", { token: adminT });
+check("level filter works", errorsOnly.data.logs.every((e) => e.level === "error"));
+const leaked = await api("GET", "/api/admin/logs?q=definitely-wrong&limit=1000", { token: adminT });
+const leaked2 = await api("GET", `/api/admin/logs?q=${user.password}&limit=1000`, { token: adminT });
+check("passwords never appear in the logs", leaked.data.count === 0 && leaked2.data.count === 0);
+const all = await api("GET", "/api/admin/logs?limit=1000", { token: adminT });
+check("logs arrive from every service", ["gateway", "realtime", "simulation", "scenarios", "agent", "stats"].every((sv) => all.data.counts[sv]),
+  Object.keys(all.data.counts).join(", "));
+
 console.log("-- admin usage statistics");
 const adminToken = (await api("POST", "/api/auth/login", { body: ADMIN })).data?.token;
 check("admin login", !!adminToken);

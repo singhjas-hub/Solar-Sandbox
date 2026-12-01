@@ -856,6 +856,50 @@ $("btn-admin").onclick = showAdmin;
 $("btn-admin-refresh").onclick = showAdmin;
 $("btn-admin-close").onclick = () => $("admin").classList.add("hidden");
 
+// ------------------------------------------------------------------ central logs (admin)
+// Structured logs from every service, searched through GET /api/admin/logs (the stats service keeps them).
+let logsTimer = null;
+async function refreshLogs() {
+  const p = new URLSearchParams({ limit: "300" });
+  for (const [id, key] of [["logs-service", "service"], ["logs-level", "level"], ["logs-rid", "request_id"], ["logs-q", "q"]]) {
+    const v = $(id).value.trim(); if (v) p.set(key, v);
+  }
+  let data;
+  try { data = await api("GET", `/api/admin/logs?${p}`); }
+  catch (e) { $("logs-summary").textContent = `Logs unavailable: ${e.message} (the stats service collects them)`; return; }
+  const services = Object.keys(data.counts).sort();
+  const sel = $("logs-service");
+  for (const s of services) if (![...sel.options].some((o) => o.value === s)) sel.add(new Option(s, s));
+  const errs = services.reduce((n, s) => n + data.counts[s].error, 0), warns = services.reduce((n, s) => n + data.counts[s].warn, 0);
+  $("logs-summary").textContent = `Showing ${data.count} of ${data.stored} stored entries (newest first) · ${errs} errors and ${warns} warnings since the collector started · ` +
+    services.map((s) => `${s} ${Object.values(data.counts[s]).reduce((a, b) => a + b, 0)}`).join(" · ");
+  const known = new Set(["ts", "level", "service", "msg", "request_id", "pod"]);
+  $("logs-table").querySelector("tbody").innerHTML = data.logs.map((e) => {
+    const extra = Object.fromEntries(Object.entries(e).filter(([k]) => !known.has(k)));
+    const time = new Date(e.ts).toLocaleTimeString([], { hour12: false }) + "." + String(new Date(e.ts).getMilliseconds()).padStart(3, "0");
+    return `<tr class="lv-${e.level}" title="${escapeHtml(JSON.stringify(extra))}">
+      <td class="mono">${time}</td><td><span class="lvl ${e.level}">${e.level}</span></td><td>${escapeHtml(e.service)}</td>
+      <td>${escapeHtml(e.msg)}${Object.keys(extra).length ? `<div class="extra mono">${escapeHtml(JSON.stringify(extra)).slice(0, 220)}</div>` : ""}</td>
+      <td>${e.request_id ? `<a href="#" class="rid mono" data-rid="${escapeHtml(String(e.request_id).replace(/-f\d+$/, ""))}">${escapeHtml(String(e.request_id))}</a>` : ""}</td></tr>`;
+  }).join("") || `<tr><td colspan="5" class="muted">No matching log entries</td></tr>`;
+}
+$("logs-table").addEventListener("click", (e) => {
+  const a = e.target.closest("a.rid");
+  if (a) { e.preventDefault(); $("logs-rid").value = a.dataset.rid; refreshLogs(); return; } // follow one request through every service
+  const row = e.target.closest("tr");
+  if (row) row.classList.toggle("open");
+});
+for (const id of ["logs-service", "logs-level"]) $(id).addEventListener("change", refreshLogs);
+let logsSearchTimer = null; // wait until typing pauses before searching
+for (const id of ["logs-rid", "logs-q"]) $(id).addEventListener("input", () => { clearTimeout(logsSearchTimer); logsSearchTimer = setTimeout(refreshLogs, 300); });
+function toggleLogs(open) {
+  $("logs").classList.toggle("hidden", !open);
+  clearInterval(logsTimer);
+  if (open) { refreshLogs(); logsTimer = setInterval(() => { if ($("logs-live").checked) refreshLogs(); }, 2000); }
+}
+$("btn-logs").onclick = () => toggleLogs(true);
+$("btn-logs-close").onclick = () => toggleLogs(false);
+
 // ------------------------------------------------------------------ outage demo (admin)
 const SERVICE_INFO = {
   simulation: "Physics engine. Down: the planets freeze and a warning appears; everything else keeps working. Break just 1 of 2 copies and nobody notices, because the realtime service retries on the healthy copy.",
@@ -999,6 +1043,7 @@ function logout() {
   for (const name of [...visuals.keys()]) removeVisual(name);
   ["topbar", "controls", "inspector", "hint"].forEach((id) => $(id).classList.add("hidden"));
   toggleChaos(false);
+  toggleLogs(false);
   $("agent-panel").classList.add("hidden");
   $("login").classList.remove("hidden");
 }
@@ -1015,6 +1060,7 @@ async function start() {
   $("who").textContent = `${auth.username}${auth.role === "admin" ? " (admin)" : ""}`;
   $("btn-admin").classList.toggle("hidden", auth.role !== "admin");
   $("btn-chaos").classList.toggle("hidden", auth.role !== "admin");
+  $("btn-logs").classList.toggle("hidden", auth.role !== "admin");
   $("speed-label").textContent = `${speedValue()} days/s`;
   refreshScenarios();
   connect();

@@ -21,7 +21,8 @@ Prometheus/Grafana monitoring and a load-testing tool to demonstrate scaling.
 5. [API documentation](#api-documentation)
 6. [Example use cases](#example-use-cases)
 7. [Testing, load testing and monitoring](#testing-load-testing-and-monitoring)
-8. [Project structure](#project-structure)
+8. [Logging](#logging)
+9. [Project structure](#project-structure)
 
 ---
 
@@ -220,6 +221,7 @@ The server also pushes `{"type":"event","event":{...}}` for collisions and chang
 | GET | `/api/admin/events?limit=50` | Recent simulation events (collisions, bodies added/changed) |
 | GET | `/api/admin/sessions` | Live simulation sessions on a realtime pod |
 | GET | `/api/admin/health` | Up/down and response time of every service |
+| GET | `/api/admin/logs` | **Central logs** from every service, newest first. Filters: `service`, `level` (minimum: `debug`/`info`/`warn`/`error`), `request_id` (prefix), `q` (text search), `since` (ISO time), `limit` (max 1000). Also returns counts per service and level |
 | GET | `/api/admin/chaos` | Outage-demo status of every copy (replica) of every service |
 | POST | `/api/admin/chaos` | `{"service":"simulation","mode":"down"\|"slow"\|"normal","scope":"all"\|"one"}`: break, slow down or restore a service |
 
@@ -271,6 +273,32 @@ per-endpoint statistics, the same data as the **Admin stats** window in the UI.
 different simulation pods answered, which shows load balancing across replicas. To show scaling, run it against EKS
 with `--levels 1,10,25,50,100,150` while `kubectl get hpa -w` shows pods being added, then compare with
 `kubectl scale deployment simulation --replicas=1` and the HPA removed.
+
+## Logging
+
+Every service writes **structured JSON logs**, one line per event, and ships them in batches (every second) to a
+central log collector that runs inside the `stats` service. Admins can search them in the app (**Logs** button) or
+through `GET /api/admin/logs`.
+
+```json
+{"ts":"2026-12-01T23:44:57.120Z","level":"warn","service":"gateway","pod":"gateway-7d9f-x2","msg":"failed login","username":"bob","ip":"10.0.0.4","request_id":"5f1c2a9e-b3d4"}
+```
+
+- **Request IDs.** The gateway gives every request an `x-request-id` (or keeps the caller's) and returns it in the
+  response header. It is forwarded to every service the request touches, so filtering by one ID shows the whole path:
+  gateway → scenarios, or gateway → realtime → simulation. Each simulation frame of a live session gets
+  `<session id>-f<frame number>`.
+- **What gets logged.** Every API request (method, path, status, time, user), logins and failed logins, sign-ups,
+  live session start and end, scenario saves, collisions and tidal disruptions, slow physics steps (over 250 ms), the
+  AI agent's actions, service outages and recoveries, outage-demo changes, Kafka and database connection problems, and
+  every unhandled error with its stack trace. Passwords and tokens are never logged.
+- **Levels.** `debug` (health checks, metrics scrapes, routine per-frame physics steps), `info`, `warn` (4xx, failed
+  logins, slow steps), `error` (5xx, crashes, outages). Set `LOG_LEVEL=debug` to see everything.
+- **Storage.** The collector keeps the newest 5,000 entries in memory (`MAX_LOGS`). The JSON lines also go to
+  stdout, so `docker compose logs -f gateway` or `kubectl logs -n solar deploy/gateway` (and CloudWatch on EKS)
+  still have the full history.
+- **When the collector is down** (for example during the outage demo), services keep their logs in a queue and
+  send them when it comes back, so nothing about the outage is lost.
 
 ## Resilience demo: what happens when a service goes down
 
@@ -345,4 +373,7 @@ The chat panel shows which mode answered. If Bedrock fails, the agent automatica
 | `KAFKA_BROKERS` | gateway, realtime, stats | HTTP fallback to stats |
 | `FPS`, `MAX_SESSIONS` | realtime | 20, 200 |
 | `WORKERS` | simulation | 1 |
+| `LOG_COLLECTOR_URL` | all | none (stdout only); `http://stats:8000` in Compose and Kubernetes |
+| `LOG_LEVEL` | all | `info` |
+| `MAX_LOGS` | stats | 5000 |
 | `AGENT_MODE`, `BEDROCK_MODEL_ID`, `AWS_*` | agent | `offline` (free); `bedrock` to use Claude 3 Haiku on Bedrock |
