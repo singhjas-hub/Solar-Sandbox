@@ -137,7 +137,7 @@ def test_asteroid_impact_preset_hits_earth():
             hit = events[0]
             assert hit["survivor"] == "Earth" and 115 <= day <= 125
             assert 15 < hit["impact_speed_kms"] < 30          # realistic asteroid impact speed
-            assert hit["energy_megatons"] > 1e6
+            assert hit["energy_megatons"] > 1e13          # ~100,000x the dinosaur-killer: sterilises Earth
             return
     raise AssertionError("the impactor never hit Earth")
 

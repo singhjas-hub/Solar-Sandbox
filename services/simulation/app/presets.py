@@ -146,9 +146,13 @@ def aim_impactor(bodies, target, impactor, travel_days=60.0, speed=0.012, dt=0.2
 
 
 def asteroid_impact():
-    """A 100 km asteroid on a collision course with Earth (impact after about 120 days)."""
+    """A 500 km asteroid on a collision course with Earth (impact after about 120 days).
+
+    That is ~50x wider than the 10 km asteroid that killed the dinosaurs and ~125,000x its mass:
+    an impact this size would melt Earth's crust and boil the oceans, sterilising the planet.
+    Mass: a 500 km rocky body (3,000 kg/m^3) is about 1.6e21 kg = 7.9e-10 solar masses."""
     bodies = to_barycentric(_solar_system())
-    impactor = {"name": "Impactor", "type": "asteroid", "mass": 3e-13, "radius": 100.0, "color": "#c9b8a0"}
+    impactor = {"name": "Impactor", "type": "asteroid", "mass": 7.9e-10, "radius": 500.0, "color": "#c9b8a0"}
     bodies.append(aim_impactor(bodies, "Earth", impactor, travel_days=120, speed=0.012))
     return bodies
 
@@ -220,7 +224,7 @@ def rogue_star():
 
 PRESETS = {
     "solar-system": ("The real solar system: Sun, eight planets and the asteroid belt", solar_system),
-    "asteroid-impact": ("An asteroid is on a collision course with Earth", asteroid_impact),
+    "asteroid-impact": ("A planet-killer asteroid is on a collision course with Earth", asteroid_impact),
     "rogue-planet": ("A rogue planet 10x Jupiter's mass: past Earth, or into the Sun", rogue_planet),
     "rogue-star": ("A brown dwarf star tears through the solar system", rogue_star),
     "jupiter-star": ("What if Jupiter were 80x heavier (a tiny star)?", jupiter_star),
@@ -230,7 +234,7 @@ PRESETS = {
 }
 
 # Suggested playback speed (simulated days per real second) for presets that need it
-SPEED = {"small-black-hole": 6, "supermassive-black-hole": 0.25, "asteroid-impact": 30}
+SPEED = {"small-black-hole": 6, "supermassive-black-hole": 0.25, "asteroid-impact": 20}
 
 
 def list_presets():
