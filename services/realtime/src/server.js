@@ -16,6 +16,10 @@ const INTERNAL_TOKEN = process.env.INTERNAL_TOKEN || "";
 const SIMULATION_URL = process.env.SIMULATION_URL || "http://localhost:8101";
 const FPS = Number(process.env.FPS || 20);
 const MAX_DT = 0.5; // days; smaller steps = more accurate inner planets
+// Physics time allowed per frame. A heavy scene at a very high speed would need more than one frame's
+// worth of time and the stream would stutter, so we simulate fewer days per frame instead: the motion
+// stays smooth and the browser shows the speed actually reached.
+const FRAME_BUDGET_MS = Number(process.env.FRAME_BUDGET_MS || 40);
 const MAX_SESSIONS = Number(process.env.MAX_SESSIONS || 200);
 const agent = new http.Agent({ keepAlive: true, maxSockets: 64 });
 
@@ -99,6 +103,7 @@ async function handleCommand(session, msg) {
       if (preset && preset.speed) session.daysPerSecond = preset.speed; // e.g. slow motion for the supermassive black hole
       session.bodies = bodies.map(cleanBody); session.t = 0; session.trailReset = true;
       session.epoch++; // any frame still being computed belongs to the old scenario: drop it
+      session.msPerDay = 0; // a new scene: learn its cost again
       log.info(`loaded ${msg.preset || "custom scenario"} (${bodies.length} bodies)`, { request_id: session.rid, user: session.user, event: "load" });
       emit(session, { type: "loaded", source: msg.preset || "custom", bodies: bodies.length });
       break;
@@ -162,6 +167,7 @@ async function handleCommand(session, msg) {
 
 function sendFrame(session, frameEvents, computeMs) {
   send(session.ws, { type: "frame", t: session.t, running: session.running, daysPerSecond: session.daysPerSecond,
+    effectiveDps: session.effectiveDps,
     bodies: session.bodies, events: frameEvents, compute_ms: computeMs, resetTrails: !!session.trailReset });
   session.trailReset = false;
 }
@@ -169,7 +175,8 @@ function sendFrame(session, frameEvents, computeMs) {
 // ------------------------------------------------------------------ simulation loop
 async function tick(session) {
   if (!session.running || session.inFlight || !session.bodies.length) return;
-  const daysPerFrame = session.daysPerSecond / FPS;
+  let daysPerFrame = session.daysPerSecond / FPS;
+  if (session.msPerDay) daysPerFrame = Math.min(daysPerFrame, Math.max(MAX_DT, FRAME_BUDGET_MS / session.msPerDay));
   const steps = Math.max(1, Math.ceil(daysPerFrame / MAX_DT));
   session.inFlight = true;
   const sent = session.bodies, epoch = session.epoch;
@@ -184,6 +191,10 @@ async function tick(session) {
     if (session.bodies === sent) session.bodies = r.bodies;
     else session.bodies = mergeEdits(r.bodies, sent, session.bodies);
     session.t += r.elapsed_days;
+    // learn how expensive this scene is (ms of physics per simulated day), smoothed over a few frames
+    const perDay = r.compute_ms / Math.max(1e-6, Math.abs(r.elapsed_days));
+    session.msPerDay = session.msPerDay ? session.msPerDay * 0.7 + perDay * 0.3 : perDay;
+    session.effectiveDps = Math.round(r.elapsed_days * FPS * 10) / 10;
     for (const ev of r.events) if (!quiet(ev)) emit(session, ev); // the browser still gets every event in the frame
     if (!session.physicsOk) { // simulation came back: tell the browser once
       log.info(`physics service back after ${Date.now() - session.physicsDownSince} ms`, { request_id: session.rid, event: "recovered" });

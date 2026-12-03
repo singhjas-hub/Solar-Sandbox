@@ -22,7 +22,7 @@ SOFTENING = 1e-7
 # pull is ignored. That keeps hundreds of asteroids cheap: O(n * massive) instead of O(n^2).
 MASSLESS = 1e-11
 C = 173.1446326846693       # speed of light in AU/day
-ETA = 0.03                  # accuracy of the adaptive time step (smaller = more accurate)
+ETA = 0.04                  # accuracy of the adaptive time step (smaller = more accurate)
 MAX_SUBSTEPS = 150          # per requested step (keeps each request fast even near a black hole)
 DEBRIS_MASS = 1e-16
 
@@ -87,24 +87,64 @@ class NBodySystem:
         self.effects = effects
         self.rng = np.random.default_rng()
         self.substeps_used = 0
+        self._cache = None
+
+    # ------------------------------------------------------------------ per-body properties
+    # These only change when bodies merge, break up or are added, so they are worked out once and
+    # reused for every small step instead of being rebuilt hundreds of times per request.
+    def _static(self) -> dict:
+        if self._cache is None:
+            types = np.array([m["type"] for m in self.meta])
+            real = np.array([m["radius"] for m in self.meta]) / KM_PER_AU
+            frag = (types == "fragment") | (types == "debris")
+            bh = types == "blackhole"
+            active = (self.mass > MASSLESS) & ~frag
+            src = np.nonzero(active)[0]
+            # collision distance for every (body, source) pair; black holes use their real horizon,
+            # pieces of debris never hit each other (-inf)
+            reach = self.hit[:, None] + self.hit[src][None, :]
+            bh_reach = np.where(frag[:, None] & bh[src][None, :], self.hit[src][None, :] + real[:, None],
+                                np.where(bh[:, None] & frag[src][None, :], self.hit[:, None] + real[src][None, :],
+                                         real[:, None] + real[src][None, :]))
+            reach = np.where(bh[:, None] | bh[src][None, :], bh_reach, reach)
+            reach[frag[:, None] & frag[src][None, :]] = -np.inf
+            self._cache = {"types": types, "real": real, "frag": frag, "bh": bh, "active": active, "src": src,
+                           "reach": reach, "self_idx": (src, np.arange(len(src)))}
+        return self._cache
 
     # ------------------------------------------------------------------ helpers for the arrays
     def _real_radius(self) -> np.ndarray:
-        return np.array([m["radius"] for m in self.meta]) / KM_PER_AU
+        return self._static()["real"]
 
     def _types(self) -> np.ndarray:
-        return np.array([m["type"] for m in self.meta])
+        return self._static()["types"]
 
     def _sources(self) -> np.ndarray:
         """Bodies whose gravity is computed. Fragments and debris still carry their mass (it is added
         to whatever swallows them) but their own tiny pull is ignored: far cheaper, same result."""
-        t = self._types()
-        return (self.mass > MASSLESS) & (t != "fragment") & (t != "debris")
+        return self._static()["active"]
+
+    def _pairs(self):
+        """Separation and squared distance from every body to every gravity source (computed once per
+        small step and shared by gravity, collisions and the time-step limit)."""
+        st = self._static()
+        src = st["src"]
+        diff = self.pos[src][np.newaxis, :, :] - self.pos[:, np.newaxis, :]
+        d2 = np.einsum("ijk,ijk->ij", diff, diff) + SOFTENING ** 2
+        d2[st["self_idx"]] = np.inf
+        return src, diff, d2
+
+    def _acc(self, pairs) -> np.ndarray:
+        src, diff, d2 = pairs
+        if len(src) == 0:
+            return np.zeros_like(self.pos)
+        return G * np.einsum("ij,ijk->ik", self.mass[src][np.newaxis, :] * d2 ** -1.5, diff)
 
     def _keep(self, keep: list[int]):
         self.mass, self.pos, self.vel, self.hit = self.mass[keep], self.pos[keep], self.vel[keep], self.hit[keep]
         self.names = [self.names[k] for k in keep]
         self.meta = [self.meta[k] for k in keep]
+        self._cache = None
 
     def _add(self, new: list[dict]):
         if not new:
@@ -115,23 +155,21 @@ class NBodySystem:
         self.mass = np.concatenate([self.mass, [b["mass"] for b in new]])
         self.pos = np.vstack([self.pos, [b["pos"] for b in new]])
         self.vel = np.vstack([self.vel, [b["vel"] for b in new]])
+        self._cache = None
 
     # ------------------------------------------------------------------ stepping
-    def _time_step_limit(self, acc: np.ndarray) -> float:
+    def _time_step_limit(self, acc: np.ndarray, pairs=None) -> float:
         """Largest safe step: ETA * sqrt(distance to the strongest attractor / acceleration).
 
         Near the Sun this is days, so nothing changes. Near a black hole it drops to minutes,
         which keeps fast, close orbits accurate instead of slinging bodies off to infinity.
         """
-        src = np.nonzero(self._sources())[0]
+        src, _, d2 = pairs if pairs is not None else self._pairs()
         if len(src) == 0 or len(self.mass) < 2:
             return np.inf
-        diff = self.pos[src][np.newaxis, :, :] - self.pos[:, np.newaxis, :]
-        d2 = np.sum(diff * diff, axis=-1) + SOFTENING ** 2
-        d2[src, np.arange(len(src))] = np.inf
         pull = self.mass[src][np.newaxis, :] / d2
         r_dom = np.sqrt(d2[np.arange(len(self.mass)), pull.argmax(axis=1)])
-        a = np.sqrt(np.sum(acc * acc, axis=1))
+        a = np.sqrt(np.einsum("ij,ij->i", acc, acc))
         ok = (a > 0) & np.isfinite(r_dom)
         return float(ETA * np.sqrt(r_dom[ok] / a[ok]).min()) if ok.any() else np.inf
 
@@ -140,10 +178,10 @@ class NBodySystem:
         events: list[dict] = []
         if len(self.mass) == 0:
             return events
-        active = self._sources()
-        acc = accelerations(self.pos, self.mass, active)
+        pairs = self._pairs()
+        acc = self._acc(pairs)
         for _ in range(steps):
-            limit = self._time_step_limit(acc)
+            limit = self._time_step_limit(acc, pairs)
             sub = 1 if abs(dt) <= limit else min(MAX_SUBSTEPS, int(np.ceil(abs(dt) / limit)))
             h = dt / sub
             self.substeps_used += sub
@@ -151,21 +189,22 @@ class NBodySystem:
                 self.vel += 0.5 * h * acc
                 prev = self.pos.copy()
                 self.pos += h * self.vel
+                pairs = self._pairs()
                 # check for contact BEFORE the next gravity kick: overlapping bodies would otherwise
                 # get a huge, unphysical kick from being almost on top of each other
                 if collisions and len(self.mass) > 1:
-                    n_before = len(self.mass)
-                    events.extend(self._merge_collisions(prev))
+                    cache = self._cache
+                    events.extend(self._merge_collisions(prev, pairs))
                     if self.effects:
                         events.extend(self._tidal_disruptions())
-                    if len(self.mass) != n_before or len(active) != len(self.mass):
-                        active = self._sources()
-                acc = accelerations(self.pos, self.mass, active)
+                    if self._cache is not cache:   # bodies merged, broke up or were added
+                        pairs = self._pairs()
+                acc = self._acc(pairs)
                 self.vel += 0.5 * h * acc
         return events
 
     # ------------------------------------------------------------------ collisions
-    def _merge_collisions(self, prev: np.ndarray | None = None) -> list[dict]:
+    def _merge_collisions(self, prev: np.ndarray | None = None, pairs=None) -> list[dict]:
         """Merge bodies whose surfaces touch (perfectly inelastic collision).
 
         Swept test: uses the closest approach during the last step (bodies move in straight lines
@@ -174,36 +213,36 @@ class NBodySystem:
         Black holes always use their real event horizon: something "hits" a black hole when it
         crosses the horizon.
         """
-        src = np.nonzero(self._sources())[0]
+        st = self._static()
+        src, end, d2 = pairs if pairs is not None else self._pairs()
         if len(src) == 0:
             return []
-        end = self.pos[src][np.newaxis, :, :] - self.pos[:, np.newaxis, :]   # separation now, (n, m, 3)
+        reach = st["reach"]
+        types, bh = st["types"], st["bh"]
+        # quick test first: a pair can only have touched during the step if it is now closer than
+        # its contact distance plus how far both bodies moved. Usually no pair passes, and we stop here.
         if prev is None:
-            dist = np.sqrt(np.sum(end * end, axis=-1))
+            near = d2 < reach ** 2
         else:
-            start = prev[src][np.newaxis, :, :] - prev[:, np.newaxis, :]     # separation at step start
-            move = end - start
-            mm = np.sum(move * move, axis=-1)
-            t = np.clip(-np.sum(start * move, axis=-1) / np.where(mm > 0, mm, 1), 0.0, 1.0)
-            closest = start + t[..., None] * move
-            dist = np.sqrt(np.sum(closest * closest, axis=-1))           # (n, m)
-        types = self._types()
-        real = self._real_radius()
-        bh = types == "blackhole"
-        reach = self.hit[:, None] + self.hit[src][None, :]
-        bh_pair = bh[:, None] | bh[src][None, :]
-        # black holes: an intact body is swallowed when it crosses the real event horizon; already
-        # shredded matter (fragments, debris) falls in once it reaches the hole's visible size
-        frag_all = (types == "fragment") | (types == "debris")
-        bh_reach = np.where(frag_all[:, None] & bh[src][None, :], self.hit[src][None, :] + real[:, None],
-                            np.where(bh[:, None] & frag_all[src][None, :], self.hit[:, None] + real[src][None, :],
-                                     real[:, None] + real[src][None, :]))
-        reach = np.where(bh_pair, bh_reach, reach)
-        touch = dist < reach
-        touch[src, np.arange(len(src))] = False
-        frag = (types == "fragment") | (types == "debris")
-        touch &= ~(frag[:, None] & frag[src][None, :])                    # pieces of debris don't re-merge
-        rows, cols = np.nonzero(touch)
+            moved = np.sqrt(np.einsum("ij,ij->i", self.pos - prev, self.pos - prev))
+            lim = reach + moved[:, None] + moved[src][None, :]
+            near = d2 < np.where(lim > 0, lim, 0) ** 2
+        rows, cols = np.nonzero(near)
+        if len(rows) == 0:
+            return []
+        # exact swept test for the few close pairs: closest approach during the step
+        e = end[rows, cols]
+        if prev is None:
+            dist = np.sqrt(np.einsum("ij,ij->i", e, e))
+        else:
+            start = prev[src[cols]] - prev[rows]
+            move = e - start
+            mm = np.einsum("ij,ij->i", move, move)
+            t = np.clip(-np.einsum("ij,ij->i", start, move) / np.where(mm > 0, mm, 1), 0.0, 1.0)
+            closest = start + t[:, None] * move
+            dist = np.sqrt(np.einsum("ij,ij->i", closest, closest))
+        touch = dist < reach[rows, cols]
+        rows, cols = rows[touch], cols[touch]
         if len(rows) == 0:
             return []
         pairs = sorted({tuple(sorted((int(i), int(src[j])))) for i, j in zip(rows, cols)},
