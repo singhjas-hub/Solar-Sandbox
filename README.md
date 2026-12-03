@@ -21,8 +21,9 @@ Prometheus/Grafana monitoring and a load-testing tool to demonstrate scaling.
 5. [API documentation](#api-documentation)
 6. [Example use cases](#example-use-cases)
 7. [Testing, load testing and monitoring](#testing-load-testing-and-monitoring)
-8. [Logging](#logging)
-9. [Project structure](#project-structure)
+8. [Performance](#performance)
+9. [Logging](#logging)
+10. [Project structure](#project-structure)
 
 ---
 
@@ -41,7 +42,7 @@ Prometheus/Grafana monitoring and a load-testing tool to demonstrate scaling.
 | **Asteroid belt** | 150 asteroids plus Ceres, Vesta and Pallas between Mars and Jupiter. Small rocks are "test particles" (they feel gravity but don't pull), which keeps hundreds of bodies cheap to simulate. Rocks knocked off their orbits (by a rogue planet, a black hole...) grow brighter and leave red trails |
 | **Planet-killer impacts** | A big enough hit changes a planet for good: its crust melts into glowing magma that slowly cools to dark rock with glowing cracks, a thick ash cloud replaces its clouds, and its sky turns a dusky red |
 | **Impact debris** | An asteroid hitting a planet throws real debris particles off the surface: slow pieces fall back, fast ones escape into their own orbits |
-| **Realistic black holes** | Gravitational lensing bends the stars and the far side of the glowing accretion disk around a black shadow with a bright photon ring. The disk is turbulent, brighter on the side spinning towards you (relativistic beaming), and the hole has jets. A *small* black hole tears anything that comes too close into a stream of fragments (spaghettification): you see the body stretch, break up, and the stream wrap around the hole while some of it falls in. A *supermassive* one has an event horizon so large that its tides are gentle there, so planets and even the Sun cross it whole, dimming and reddening as they fall in. Adaptive time steps keep the fast orbits near a black hole accurate |
+| **Realistic black holes** | Ray-traced in the browser: every pixel near the hole follows a light ray through the curved space around it (Schwarzschild geometry). You see the black shadow (about 2.6x the event horizon) edged by a thin photon ring, the far side of the accretion disk lifted over the top and under the bottom of the shadow, and the stars, the Milky Way, planets and orbit trails behind the hole bent into arcs and an Einstein ring. The disk's gas orbits faster near the hole, is white-hot at its inner edge and dark red further out, looks brighter on the side moving towards you (Doppler beaming) and redder close to the horizon (gravitational redshift). It flares when the hole swallows something, and your vision darkens and reddens at the edges as you get close. A *small* black hole tears anything that comes too close into a stream of fragments (spaghettification): you see the body stretch, break up, and the stream wrap around the hole while some of it falls in. A *supermassive* one has an event horizon so large that its tides are gentle there, so planets and even the Sun cross it whole, dimming and reddening as they fall in. Adaptive time steps keep the fast orbits near a black hole accurate |
 | **Launch asteroids** | Click any body and press **Launch asteroid**: the physics service works out the launch point by running time backwards, so the rock really hits after the number of days you pick |
 | **Presets** | Real solar system with asteroid belt, a 500 km planet-killer asteroid on a collision course with Earth (the camera tracks Earth automatically), rogue planet (10x Jupiter) that either swings past Earth or, about 40% of the time, plunges into the Sun, rogue brown dwarf, Jupiter turned into a star (80x), binary suns, a small black hole that spaghettifies Earth, a supermassive black hole that swallows the solar system (plays in slow motion) |
 | **Outage demo** | Admins can break any service (or one copy of it) and watch the app degrade gracefully and recover; see [Resilience demo](#resilience-demo-what-happens-when-a-service-goes-down) |
@@ -264,7 +265,7 @@ per-endpoint statistics, the same data as the **Admin stats** window in the UI.
 |---|---|
 | Physics unit tests (23): orbit period, energy, momentum and mass conservation, Kepler's third law, that each "what if" preset really disturbs the planets, aimed impacts, swept collisions (no tunnelling), the asteroid belt, impact debris, spaghettification, swallowing whole, adaptive time steps | `cd services/simulation && pytest -q` |
 | AI agent tests (6): English → actions, questions answered from the state, the model's tool calls are validated | `cd services/agent && pytest -q` |
-| End-to-end test of the running system (59 checks): auth, access control, physics, scenarios, the WebSocket, live edits changing the physics, asteroid launches, debris, both black holes, the rogue planet hitting the Sun, the AI agent, every outage scenario, admin stats | `node tests/e2e.mjs http://localhost:8080` |
+| End-to-end test of the running system (67 checks): auth, access control, physics, scenarios, the WebSocket, live edits changing the physics, asteroid launches, debris, both black holes, the rogue planet hitting the Sun, the AI agent, every outage scenario, admin stats | `node tests/e2e.mjs http://localhost:8080` |
 | Load test: ramps concurrent users, records latency, saves CSV and chart | `python loadtest/loadtest.py --url http://localhost:8080 --levels 1,5,10,25,50 --duration 20` |
 | Locust (off-the-shelf alternative with a web UI) | `pip install locust && locust -f loadtest/locustfile.py --host http://localhost:8080` |
 | Live dashboards | `docker compose --profile monitoring up` → Grafana at http://localhost:3000 |
@@ -273,6 +274,17 @@ per-endpoint statistics, the same data as the **Admin stats** window in the UI.
 different simulation pods answered, which shows load balancing across replicas. To show scaling, run it against EKS
 with `--levels 1,10,25,50,100,150` while `kubectl get hpa -w` shows pods being added, then compare with
 `kubectl scale deployment simulation --replicas=1` and the HPA removed.
+
+## Performance
+
+- **Physics.** Each request runs hundreds of small steps. Body properties are worked out once per request, not
+  per step; the distances computed for gravity are reused for collision checks; and a quick distance test means the
+  exact (swept) collision test only runs for pairs that are actually close. A year of the solar system with its
+  asteroid belt takes about 45 ms.
+- **Steady frame rate.** The realtime service learns how expensive the current scene is and never asks for more
+  physics per frame than fits in `FRAME_BUDGET_MS`, so the stream stays at about 20 frames per second at any speed.
+- **Adaptive resolution.** The browser lowers its rendering resolution when frames take too long (a big window, a
+  ray-traced black hole filling the screen, a slow GPU) and raises it again when there is time to spare.
 
 ## Logging
 
@@ -372,6 +384,7 @@ The chat panel shows which mode answered. If Bedrock fails, the agent automatica
 | `DATABASE_URL` | gateway, scenarios | in-memory / SQLite |
 | `KAFKA_BROKERS` | gateway, realtime, stats | HTTP fallback to stats |
 | `FPS`, `MAX_SESSIONS` | realtime | 20, 200 |
+| `FRAME_BUDGET_MS` | realtime | 40: physics time per frame; a scene too heavy for the chosen speed runs a little slower instead of stuttering, and the speed label shows the speed reached |
 | `WORKERS` | simulation | 1 |
 | `LOG_COLLECTOR_URL` | all | none (stdout only); `http://stats:8000` in Compose and Kubernetes |
 | `LOG_LEVEL` | all | `info` |

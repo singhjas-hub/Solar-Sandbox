@@ -237,7 +237,7 @@ function blackHoleModel(body) {
   aura.scale.setScalar(11);
   tiltGroup.add(aura);
   let t = 0;
-  return { root, stretch, mesh, tiltGroup,
+  return { root, stretch, mesh, tiltGroup, disk,
     update(dt, flare = 0) {
       t += dt;
       diskMat.uniforms.time.value = t;

@@ -183,6 +183,13 @@ function applyFrame(msg) {
     $("speed").value = ((Math.log10(msg.daysPerSecond) + 1) / 4.56) * 100;
     $("speed-label").textContent = `${speedValue()} days/s`;
   }
+  // the server slows a heavy scene down rather than stutter: show the speed it really reaches
+  if (msg.running && msg.effectiveDps) {
+    effSamples.push(msg.effectiveDps); if (effSamples.length > 20) effSamples.shift();
+    const eff = effSamples.reduce((a, b) => a + b, 0) / effSamples.length, want = speedValue();
+    $("speed-label").textContent = eff < want * 0.85 && effSamples.length >= 10
+      ? `${want} days/s (reaching ${+eff.toPrecision(2)})` : `${want} days/s`;
+  }
   state.t = msg.t; state.running = msg.running;
   $("sim-time").textContent = formatTime(msg.t);
   $("btn-play").textContent = msg.running ? "Pause" : "Play";
@@ -501,65 +508,219 @@ let shiftHeld = false;
 addEventListener("keydown", (e) => { if (e.key === "Shift") shiftHeld = true; });
 addEventListener("keyup", (e) => { if (e.key === "Shift") shiftHeld = false; });
 
-// ------------------------------------------------------------------ gravitational lensing
-// When a black hole is on screen the scene is drawn into a texture first, then a full-screen shader
-// bends it around each hole: light passing close to the hole is deflected (by about rE^2 / r), so the
-// stars and the far side of the accretion disk appear wrapped around a black shadow with a bright
-// photon ring. Outside black-hole scenarios the scene is drawn directly (no extra cost).
-const lensTarget = new THREE.WebGLRenderTarget(1, 1, { samples: 4 });
-lensTarget.texture.colorSpace = THREE.SRGBColorSpace; // same colours as drawing straight to the screen
-const lensMaterial = new THREE.ShaderMaterial({
-  uniforms: { tDiffuse: { value: lensTarget.texture }, res: { value: new THREE.Vector2() },
-    holes: { value: [0, 1, 2, 3].map(() => new THREE.Vector4()) }, count: { value: 0 } },
+// ------------------------------------------------------------------ ray-traced black hole
+// When a black hole is on screen, the pixels around it are drawn by following light rays through
+// the curved space around the hole (Schwarzschild geometry: photons bend with d²x/dλ² = -1.5 h² x / r⁵,
+// in units of the Schwarzschild radius). That gives what you'd really see:
+//   * a black shadow about 2.6x the event horizon, edged by a thin photon ring
+//   * the far side of the accretion disk lifted over the top and under the bottom of the shadow
+//   * the disk brighter on the side moving towards you (Doppler beaming) and redder close to the
+//     horizon (gravitational redshift); the gas orbits faster the closer it is (Kepler)
+//   * the stars, the Milky Way and planets behind the hole lensed into arcs and an Einstein ring
+// The background seen through the bent light comes from a cube map rendered from the hole's position.
+// The most prominent hole on screen is ray-traced; any others use their normal 3D model.
+const sceneTarget = new THREE.WebGLRenderTarget(1, 1, { samples: 4 });
+sceneTarget.texture.colorSpace = THREE.SRGBColorSpace;
+sceneTarget.depthTexture = new THREE.DepthTexture(1, 1, THREE.FloatType);
+const cubeTarget = new THREE.WebGLCubeRenderTarget(512, { generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
+cubeTarget.texture.colorSpace = THREE.SRGBColorSpace;
+const cubeCamera = new THREE.CubeCamera(0.01, 1e6, cubeTarget);
+if (new URLSearchParams(location.search).has("debug")) window.__bh = { cubeTarget, sceneTarget, cubeCamera, renderer: () => renderer, mat: () => holeMaterial, camera: () => camera };
+const holeMaterial = new THREE.ShaderMaterial({
+  uniforms: {
+    tScene: { value: sceneTarget.texture }, tDepth: { value: sceneTarget.depthTexture }, envMap: { value: cubeTarget.texture },
+    invProj: { value: new THREE.Matrix4() }, camWorld: { value: new THREE.Matrix4() },
+    proj: { value: new THREE.Matrix4() }, view: { value: new THREE.Matrix4() },
+    camPos: { value: new THREE.Vector3() }, holePos: { value: new THREE.Vector3() },
+    N: { value: new THREE.Vector3() }, U: { value: new THREE.Vector3() }, V: { value: new THREE.Vector3() },
+    rs: { value: 1 }, time: { value: 0 }, boost: { value: 0 }, logFar: { value: 1 }, holeDepth: { value: 1 }, aspect: { value: 1 },
+  },
   vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
-  fragmentShader: `uniform sampler2D tDiffuse; uniform vec2 res; uniform vec4 holes[4]; uniform int count; varying vec2 vUv;
-    void main() {
-      vec2 p = vUv * res;
-      float shadow = 0.0, ring = 0.0;
-      for (int i = 0; i < 4; i++) {
-        if (i >= count) break;
-        vec2 d = p - holes[i].xy;
-        float r = length(d), rs = holes[i].z, rE = rs * 1.7;
-        shadow = max(shadow, 1.0 - smoothstep(rs * 0.92, rs * 1.0, r));
-        p -= d / max(r, 1e-3) * (rE * rE / max(r, rs)) * smoothstep(rs * 0.8, rs * 1.05, r);
-        ring += exp(-pow((r - rs * 1.04) / (rs * 0.05 + 0.8), 2.0)) * holes[i].w;
+  fragmentShader: `
+    uniform sampler2D tScene, tDepth; uniform samplerCube envMap;
+    uniform mat4 invProj, camWorld, proj, view; uniform vec3 camPos, holePos, N, U, V;
+    uniform float rs, time, boost, logFar, holeDepth, aspect;
+    varying vec2 vUv;
+    const float RB = 30.0, RIN = 3.0, ROUT = 15.0;   // influence sphere, disk inner edge (ISCO) and outer edge, in rs
+    float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+    float noise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+      return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y); }
+    float fbm(vec2 p) { return noise(p) * 0.5 + noise(p * 2.03 + 7.1) * 0.3 + noise(p * 4.1 + 3.7) * 0.2; }
+    // colour of hot gas by temperature: deep red -> orange -> white -> blue-white
+    vec3 blackbody(float t) { t = max(t, 0.0);
+      return vec3(clamp(t * 1.8, 0.0, 1.6), clamp(t * t * 1.1, 0.0, 1.5), clamp(t * t * t * 0.8, 0.0, 2.0)); }
+    // what lies in a direction: the sharp scene image when that direction is on screen (and not
+    // something in front of the hole), otherwise the cube map rendered from the hole
+    vec3 background(vec3 d) {
+      vec3 cube = textureCube(envMap, d).rgb;
+      vec3 vd = mat3(view) * d;
+      if (vd.z > -0.05) return cube;                                   // behind the camera
+      vec4 c = proj * vec4(vd, 1.0);
+      vec2 uv = c.xy / c.w * 0.5 + 0.5;
+      vec2 edge = min(uv, 1.0 - uv);
+      float onScreen = smoothstep(0.0, 0.06, min(edge.x, edge.y));
+      if (onScreen <= 0.0) return cube;
+      float dd = texture2D(tDepth, uv).x;
+      if (dd < 1.0 && exp2(dd * logFar) - 1.0 < holeDepth) return cube;  // a foreground object, not background
+      return mix(cube, texture2D(tScene, uv).rgb, onScreen);
+    }
+    vec3 trace(vec3 dir, vec3 pos, out float blend) {
+      vec3 vel = dir, h = cross(pos, vel);
+      float h2 = dot(h, h);
+      // rays passing far from the hole bend less and less; fade the bending out towards the edge of the
+      // traced region so it joins the normally drawn scene without a visible seam
+      float fade = 1.0 - smoothstep(0.45 * RB, 0.9 * RB, sqrt(h2));
+      h2 *= fade;
+      vec3 disk = vec3(0.0); float tr = 1.0, minR = 1e9;
+      bool captured = false;
+      for (int i = 0; i < 280; i++) {
+        float r = length(pos);
+        minR = min(minR, r);
+        if (r < 1.0) { captured = true; break; }                       // crossed the event horizon
+        if (r > RB + 0.5 && dot(pos, vel) > 0.0) break;                 // escaped
+        float dl = clamp(0.07 * r, 0.015, 3.0);
+        vec3 nv = vel - 1.5 * h2 * pos / pow(r, 5.0) * dl;
+        vec3 np = pos + nv * dl;
+        float s0 = dot(pos, N), s1 = dot(np, N);
+        if (s0 * s1 < 0.0) {                                            // passed through the disk plane
+          vec3 pc = mix(pos, np, s0 / (s0 - s1));
+          float x = length(pc);
+          if (x > RIN && x < ROUT) {
+            float phi = atan(dot(pc, V), dot(pc, U));
+            float swirl = phi - time * 2.4 * pow(x, -1.5) * 3.0;        // inner gas laps the outer gas
+            vec2 q = vec2(cos(swirl), sin(swirl)) * x;
+            float turb = fbm(q * 0.7 + vec2(0.0, x * 0.4));
+            float fine = fbm(q * 2.6 + turb * 2.0);
+            float lanes = 0.72 + 0.28 * sin(x * 2.6 + turb * 6.0 + fine * 2.0); // dark lanes and bright filaments
+            float temp = pow(RIN / x, 0.75) * pow(max(1.0 - sqrt(RIN / x), 0.0), 0.25) * 2.0;
+            vec3 vdir = normalize(cross(N, pc));
+            float beta = min(sqrt(0.5 / x), 0.7), gam = inversesqrt(1.0 - beta * beta);
+            float delta = 1.0 / (gam * (1.0 - beta * dot(vdir, -normalize(nv))));   // Doppler factor
+            float shift = delta * sqrt(1.0 - 1.0 / x);                   // ... times gravitational redshift
+            float dens = smoothstep(RIN, RIN + 0.7, x) * (1.0 - smoothstep(ROUT * 0.5, ROUT, x)) * (0.3 + 0.7 * turb + 0.35 * fine) * lanes;
+            float a = clamp(dens * 1.1, 0.0, 0.96);
+            disk += tr * a * blackbody(temp * shift) * pow(shift, 3.0) * (0.9 + 2.5 * boost);
+            tr *= 1.0 - a;
+            if (tr < 0.02) break;
+          }
+        }
+        pos = np; vel = nv;
       }
-      vec3 col = texture2D(tDiffuse, clamp(p / res, 0.0, 1.0)).rgb;
-      col = mix(col, vec3(0.0), shadow) + vec3(1.0, 0.78, 0.5) * ring * 0.7;
+      vec3 col = 1.0 - exp(-disk * 1.1);                                // tone-map the very bright gas
+      if (!captured) {
+        col += tr * background(normalize(vel));
+        // faint orange glow from light skimming the photon sphere, stronger when the hole is feeding
+        col += vec3(1.0, 0.45, 0.15) * 0.18 * (1.0 + 2.0 * boost) * exp(-max(minR - 1.5, 0.0) * 1.6) * tr;
+      }
+      blend = smoothstep(0.55 * RB, 0.9 * RB, sqrt(dot(h, h)));          // how much of the plain scene to show
+      return col;
+    }
+    void main() {
+      vec4 scene = texture2D(tScene, vUv);
+      vec4 v = invProj * vec4(vUv * 2.0 - 1.0, -1.0, 1.0);   // near plane (the far plane loses precision)
+      vec3 dir = normalize((camWorld * vec4(v.xyz / v.w, 0.0)).xyz);
+      vec3 pos = (camPos - holePos) / rs;
+      float camR = length(pos);
+      vec3 col = scene.rgb;
+      float b = dot(pos, dir), c = dot(pos, pos) - RB * RB, disc = b * b - c;
+      bool inside = c <= 0.0, crosses = disc > 0.0 && b < 0.0;
+      if (inside || crosses) {
+        if (!inside) pos += dir * (-b - sqrt(disc));                    // start where the ray enters the sphere
+        // anything clearly in front of the hole is drawn normally (scene depth from the log depth buffer)
+        float d = texture2D(tDepth, vUv).x;
+        float viewZ = exp2(d * logFar) - 1.0;
+        bool front = d < 1.0 && viewZ < holeDepth;
+        float blend;
+        if (!front) { vec3 traced = trace(dir, pos, blend); col = mix(traced, scene.rgb, blend); }
+      }
+      // getting close: the edges of your vision darken and redden
+      float near = smoothstep(120.0, 8.0, camR);
+      vec2 e = (vUv - 0.5) * vec2(aspect, 1.0);
+      float vig = smoothstep(0.25, 1.0, length(e) * 1.25) * near;
+      col = mix(col, col * vec3(0.55, 0.12, 0.08), vig * 0.85);
       gl_FragColor = vec4(col, 1.0);
     }`,
   depthTest: false, depthWrite: false,
 });
-const lensScene = new THREE.Scene();
-lensScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), lensMaterial));
-const lensCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-const _ndc = new THREE.Vector3(), _camDir = new THREE.Vector3();
+const holeScene = new THREE.Scene();
+holeScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), holeMaterial));
+const holeCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const _ndc = new THREE.Vector3(), _camDir = new THREE.Vector3(), _hp = new THREE.Vector3(), _size = new THREE.Vector2();
+let cubeFrame = 0, cubeHole = null;
+// the black hole's size in the ray tracer: about half its drawn size (the shadow comes out ~2.6x that),
+// or its true event horizon when that is bigger (supermassive)
+function holeRs(b) { return Math.max(0.5 * visualRadius(b), (b.radius / KM_PER_AU) * AU); }
 function renderLensed(holes) {
   if (!holes.length) return false;
-  const size = renderer.getDrawingBufferSize(new THREE.Vector2());
-  if (lensTarget.width !== size.x || lensTarget.height !== size.y) lensTarget.setSize(size.x, size.y);
-  const focal = size.y / 2 / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
   camera.getWorldDirection(_camDir);
-  let n = 0;
+  // pick the hole that matters most on screen
+  let best = null, bestScore = 0;
   for (const h of holes) {
-    if (n >= 4) break;
-    const pos = h.group.position;
-    const depth = _ndc.copy(pos).sub(camera.position).dot(_camDir);
-    if (depth <= 0) continue; // behind the camera
-    _ndc.copy(pos).project(camera);
-    if (Math.abs(_ndc.x) > 1.6 || Math.abs(_ndc.y) > 1.6) continue;
-    const rPix = (visualRadius(h.body) / depth) * focal;
-    // the shadow of a black hole looks ~2.6x its horizon; keep a minimum so small holes still bend light
-    lensMaterial.uniforms.holes.value[n++].set((_ndc.x + 1) / 2 * size.x, (_ndc.y + 1) / 2 * size.y, Math.max(rPix * 1.15, 7), Math.min(1, rPix / 6));
+    const rs = holeRs(h.body), pos = h.group.position;
+    const dist = camera.position.distanceTo(pos), depth = _hp.copy(pos).sub(camera.position).dot(_camDir);
+    const inside = dist < 30 * rs;
+    if (!inside) {
+      if (depth <= 0) continue;
+      _ndc.copy(pos).project(camera);
+      const reach = (30 * rs / depth) / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)); // influence radius in screen units
+      if (Math.abs(_ndc.x) > 1 + reach * 1.2 || Math.abs(_ndc.y) > 1 + reach) continue;
+    }
+    const score = inside ? 1e9 : rs / Math.max(depth, 1e-6);
+    if (score > bestScore) { best = h; bestScore = score; }
   }
-  if (!n) return false;
-  lensMaterial.uniforms.count.value = n;
-  lensMaterial.uniforms.res.value.copy(size);
-  renderer.setRenderTarget(lensTarget);
+  if (!best) return false;
+  const pos = best.group.position, rs = holeRs(best.body);
+  renderer.getDrawingBufferSize(_size);
+  if (sceneTarget.width !== _size.x || sceneTarget.height !== _size.y) sceneTarget.setSize(_size.x, _size.y);
+  best.group.visible = false; // the ray tracer draws this hole itself
+  // background for bent light: refresh the cube map every few frames (or straight away for a new hole)
+  if (cubeHole !== best || ++cubeFrame >= 3) {
+    cubeFrame = 0; cubeHole = best;
+    cubeCamera.position.copy(pos);
+    // leave out what is right next to the hole (its own explosions and shredded pieces would fill the view)
+    for (const c of cubeCamera.children) if (c.near !== 12 * rs) { c.near = 12 * rs; c.updateProjectionMatrix(); }
+    sky.update(cubeCamera, clock.elapsedTime); // centre the sky on the hole for this render
+    cubeCamera.update(renderer, scene);
+    sky.update(camera, clock.elapsedTime);
+  }
+  renderer.setRenderTarget(sceneTarget);
   renderer.render(scene, camera);
   renderer.setRenderTarget(null);
-  renderer.render(lensScene, lensCamera);
+  best.group.visible = true;
+  const u = holeMaterial.uniforms, disk = best.model.disk;
+  disk.updateWorldMatrix(true, false);
+  disk.getWorldDirection(u.N.value);
+  u.U.value.set(1, 0, 0).applyQuaternion(disk.getWorldQuaternion(new THREE.Quaternion())).normalize();
+  u.V.value.crossVectors(u.N.value, u.U.value).normalize();
+  u.invProj.value.copy(camera.projectionMatrixInverse);
+  u.camWorld.value.copy(camera.matrixWorld);
+  u.proj.value.copy(camera.projectionMatrix);
+  u.view.value.copy(camera.matrixWorldInverse);
+  u.camPos.value.copy(camera.position);
+  u.holePos.value.copy(pos);
+  u.rs.value = rs;
+  u.time.value = clock.elapsedTime;
+  u.boost.value = best.flare || 0;
+  u.logFar.value = Math.log2(camera.far + 1);
+  u.holeDepth.value = _hp.copy(pos).sub(camera.position).dot(_camDir);
+  u.aspect.value = _size.x / _size.y;
+  renderer.render(holeScene, holeCamera);
   return true;
+}
+
+// ------------------------------------------------------------------ adaptive resolution
+// If frames take too long (a big window, huge planets filling the screen, a ray-traced black hole),
+// draw fewer pixels and let the browser scale them up; go back up when there is time to spare.
+const MAX_RATIO = Math.min(devicePixelRatio, 2), MIN_RATIO = Math.min(0.6, MAX_RATIO);
+let pixelRatio = MAX_RATIO, perfTime = 0, perfFrames = 0;
+function adaptResolution(dt) {
+  perfTime += dt; perfFrames++;
+  if (perfTime < 1.5) return;
+  const avg = perfTime / perfFrames; perfTime = 0; perfFrames = 0;
+  let next = pixelRatio;
+  if (avg > 1 / 45) next = Math.max(MIN_RATIO, pixelRatio * (avg > 1 / 25 ? 0.75 : 0.88));
+  else if (avg < 1 / 58) next = Math.min(MAX_RATIO, pixelRatio * 1.1);
+  if (Math.abs(next - pixelRatio) > 0.02) { pixelRatio = next; renderer.setPixelRatio(pixelRatio); }
 }
 
 // ------------------------------------------------------------------ render loop
@@ -633,6 +794,7 @@ function animate() {
   sky.update(camera, clock.elapsedTime);
   fx.shakeCamera(true);
   if (!renderLensed(holes)) renderer.render(scene, camera);
+  adaptResolution(dt);
   labelRenderer.render(scene, camera);
   fx.shakeCamera(false);
 }
@@ -738,7 +900,9 @@ function send(msg) {
 const speedValue = () => +Math.pow(10, -1 + 4.56 * $("speed").value / 100).toPrecision(2);
 
 // ------------------------------------------------------------------ controls
+const effSamples = [];
 $("speed").addEventListener("input", () => {
+  effSamples.length = 0;
   $("speed-label").textContent = `${speedValue()} days/s`;
   send({ type: "speed", daysPerSecond: speedValue() });
 });
