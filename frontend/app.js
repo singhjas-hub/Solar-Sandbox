@@ -96,7 +96,7 @@ function visibleHitAU(b) {
 const visuals = new Map(); // name -> { group, mesh, label, trail, prev, curr }
 const state = { ws: null, t: 0, running: false, preset: "solar-system" };
 let selected = null, following = false; // declared before the render loop starts
-let tracked = null, trackArriving = false, trackDist = 1, pendingTrack = null; // camera tracking (see trackBody)
+let tracked = null, trackArriving = false, trackDist = 1; // camera tracking (see trackBody)
 let lastBodies = [];
 let frameTime = 0, frameInterval = 50;
 
@@ -176,7 +176,6 @@ function applyFrame(msg) {
   }
   lastBodies = msg.bodies;
   updateTrackRoster();
-  if (pendingTrack && visuals.has(pendingTrack)) { trackBody(pendingTrack); pendingTrack = null; }
   checkEscapes(msg);
   if (msg.running) updateOrbitHealth();
   // a scenario can choose its own playback speed (e.g. slow motion for the supermassive black hole)
@@ -965,14 +964,11 @@ $("btn-launch").onclick = () => {
   send({ type: "launch", target: selected, travelDays: Number($("launch-days").value), radiusKm: Number($("launch-size").value) });
 };
 $("btn-play").onclick = () => send({ type: state.running ? "pause" : "play" });
-// the asteroid scenario is about Earth, so the camera goes there by itself
-const AUTO_TRACK = { "asteroid-impact": "Earth", "small-black-hole": "Earth" };
 function loadPreset(preset) {
   state.preset = preset;
   send({ type: "load", preset });
   clearTrails();
-  pendingTrack = AUTO_TRACK[preset] || null;
-  if (!pendingTrack && tracked) stopTracking();
+  if (tracked) stopTracking(); // the camera stays free: pick something to follow from the Track list
 }
 $("btn-load").onclick = () => loadPreset($("preset").value);
 $("btn-reset").onclick = () => loadPreset(state.preset);
