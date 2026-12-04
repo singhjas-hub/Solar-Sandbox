@@ -8,6 +8,7 @@ const { URL } = require("url");
 const { WebSocketServer } = require("ws");
 const events = require("./events");
 const chaos = require("./chaos");
+const { backupStep } = require("./backup-physics");
 const log = require("./logger");
 const metrics = require("./metrics")("realtime");
 
@@ -108,7 +109,10 @@ async function handleCommand(session, msg) {
       } else if (session.presetSpeed) {
         session.daysPerSecond = session.userSpeed || 30; session.presetSpeed = false;
       }
-      session.bodies = bodies.map(cleanBody); session.t = 0; session.trailReset = true;
+      session.bodies = bodies.map(cleanBody); session.trailReset = true;
+      // a browser that kept running on its own while this service was down hands back its state and time
+      session.t = !preset && Number.isFinite(msg.t) ? msg.t : 0;
+      if (!preset && msg.resume) session.trailReset = false;
       session.epoch++; // any frame still being computed belongs to the old scenario: drop it
       session.msPerDay = 0; // a new scene: learn its cost again
       log.info(`loaded ${msg.preset || "custom scenario"} (${bodies.length} bodies)`, { request_id: session.rid, user: session.user, event: "load" });
@@ -174,9 +178,9 @@ async function handleCommand(session, msg) {
   sendFrame(session, []); // show the change straight away, even when paused
 }
 
-function sendFrame(session, frameEvents, computeMs) {
+function sendFrame(session, frameEvents, computeMs, backup = false) {
   send(session.ws, { type: "frame", t: session.t, running: session.running, daysPerSecond: session.daysPerSecond,
-    effectiveDps: session.effectiveDps,
+    effectiveDps: session.effectiveDps, backup,
     bodies: session.bodies, events: frameEvents, compute_ms: computeMs, resetTrails: !!session.trailReset });
   session.trailReset = false;
 }
@@ -189,6 +193,13 @@ async function tick(session) {
   const steps = Math.max(1, Math.ceil(daysPerFrame / MAX_DT));
   session.inFlight = true;
   const sent = session.bodies, epoch = session.epoch;
+  // while the physics service is down, keep the planets moving on the backup physics and only check
+  // once a second whether the real service is back (instead of hammering it 20 times a second)
+  if (!session.physicsOk && Date.now() < session.nextProbe) {
+    runBackup(session, session.daysPerSecond / FPS);
+    session.inFlight = false;
+    return;
+  }
   try {
     await chaos.delay();
     const payload = session.collisionMode === "visible" ? sent.map((b) => ({ ...b, hit_radius: visibleHitRadius(b) })) : sent;
@@ -214,11 +225,22 @@ async function tick(session) {
   } catch (e) {
     if (session.physicsOk) { // tell the browser once, not 20 times a second
       session.physicsOk = false; session.physicsDownSince = Date.now();
-      log.error(`physics service unavailable: ${e.message}`, { request_id: session.rid, event: "outage" });
-      send(session.ws, { type: "status", service: "simulation", ok: false, error: e.message });
+      log.error(`physics service unavailable, switching to backup physics: ${e.message}`, { request_id: session.rid, event: "outage" });
+      send(session.ws, { type: "status", service: "simulation", ok: false, backup: true, error: e.message });
       emit(session, { type: "service-outage", service: "simulation", error: e.message });
     }
+    session.nextProbe = Date.now() + 1000;
+    if (session.epoch === epoch && session.bodies === sent) runBackup(session, daysPerFrame);
   } finally { session.inFlight = false; }
+}
+
+// Graceful degradation: gravity only (no collisions or black-hole tides), computed right here
+function runBackup(session, days) {
+  const r = backupStep(session.bodies, days);
+  session.bodies = r.bodies;
+  session.t += r.elapsed;
+  session.effectiveDps = Math.round(r.elapsed * FPS * 10) / 10;
+  sendFrame(session, [], 0, true);
 }
 
 // A frame was computing while the user edited something: take the stepped state and re-apply

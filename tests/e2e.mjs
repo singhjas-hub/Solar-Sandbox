@@ -191,17 +191,20 @@ check("...but physics keeps working", (await api("GET", "/api/presets", { token 
 await chaos("scenarios", "normal");
 check("scenarios restored", (await api("GET", "/api/scenarios", { token })).status === 200);
 
-const statusMsgs = [];
+const statusMsgs = [], backupFrames = [];
 await new Promise((resolve) => {
   const ws = new WebSocket(`${wsUrl}?token=${token}`);
   ws.onmessage = (m) => {
     const msg = JSON.parse(m.data);
     if (msg.type === "hello") { ws.send(JSON.stringify({ type: "load", preset: "solar-system" })); ws.send(JSON.stringify({ type: "play" }));
-      setTimeout(() => chaos("simulation", "down"), 600); setTimeout(() => chaos("simulation", "normal"), 1800); }
+      setTimeout(() => chaos("simulation", "down"), 600); setTimeout(() => chaos("simulation", "normal"), 2600); }
     if (msg.type === "status") statusMsgs.push(msg);
+    if (msg.type === "frame" && msg.backup) backupFrames.push(msg);
   };
-  setTimeout(() => { ws.close(); resolve(); }, 3200);
+  setTimeout(() => { ws.close(); resolve(); }, 4200);
 });
+check("simulation down -> planets keep moving on backup physics", backupFrames.length >= 10 && backupFrames.at(-1).t > backupFrames[0].t,
+  `${backupFrames.length} backup frames`);
 check("simulation down -> browser told physics is unavailable", statusMsgs.some((m) => m.service === "simulation" && !m.ok));
 check("simulation restored -> browser told it's back", statusMsgs.some((m) => m.service === "simulation" && m.ok));
 
@@ -222,6 +225,18 @@ check("...but saved scenarios still work", (await api("GET", "/api/scenarios", {
 await chaos("realtime", "normal");
 const wsBack = await new Promise((resolve) => { const ws = new WebSocket(`${wsUrl}?token=${token}`); ws.onopen = () => { ws.close(); resolve(true); }; ws.onerror = () => resolve(false); });
 check("realtime restored -> live stream works again", wsBack);
+// the browser ran on its own meanwhile and hands its state back: the session continues, it doesn't restart
+const resumedT = await new Promise((resolve) => {
+  const ws = new WebSocket(`${wsUrl}?token=${token}`);
+  ws.onmessage = (m) => {
+    const msg = JSON.parse(m.data);
+    if (msg.type === "hello") ws.send(JSON.stringify({ type: "load", bodies: [{ name: "Sun", mass: 1, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, radius: 696000, type: "star" },
+      { name: "Earth", mass: 3e-6, x: 1, y: 0, z: 0, vx: 0, vy: 0.0172, vz: 0, radius: 6371, type: "planet" }], t: 512, resume: true }));
+    if (msg.type === "frame") { ws.close(); resolve(msg.t); }
+  };
+  setTimeout(() => resolve(null), 3000);
+});
+check("reconnecting browser resumes at its own time", resumedT === 512, String(resumedT));
 
 console.log("-- central logging");
 const traceId = `e2e-trace-${Date.now() % 100000}`;

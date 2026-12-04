@@ -265,7 +265,7 @@ per-endpoint statistics, the same data as the **Admin stats** window in the UI.
 |---|---|
 | Physics unit tests (23): orbit period, energy, momentum and mass conservation, Kepler's third law, that each "what if" preset really disturbs the planets, aimed impacts, swept collisions (no tunnelling), the asteroid belt, impact debris, spaghettification, swallowing whole, adaptive time steps | `cd services/simulation && pytest -q` |
 | AI agent tests (6): English → actions, questions answered from the state, the model's tool calls are validated | `cd services/agent && pytest -q` |
-| End-to-end test of the running system (67 checks): auth, access control, physics, scenarios, the WebSocket, live edits changing the physics, asteroid launches, debris, both black holes, the rogue planet hitting the Sun, the AI agent, every outage scenario, admin stats | `node tests/e2e.mjs http://localhost:8080` |
+| End-to-end test of the running system (69 checks): auth, access control, physics, scenarios, the WebSocket, live edits changing the physics, asteroid launches, debris, both black holes, the rogue planet hitting the Sun, the AI agent, every outage scenario, admin stats | `node tests/e2e.mjs http://localhost:8080` |
 | Load test: ramps concurrent users, records latency, saves CSV and chart | `python loadtest/loadtest.py --url http://localhost:8080 --levels 1,5,10,25,50 --duration 20` |
 | Locust (off-the-shelf alternative with a web UI) | `pip install locust && locust -f loadtest/locustfile.py --host http://localhost:8080` |
 | Live dashboards | `docker compose --profile monitoring up` → Grafana at http://localhost:3000 |
@@ -321,10 +321,10 @@ their health every 2 seconds, and keeps an incident log. **Break** makes a servi
 | Break... | What you'll see | Why |
 |---|---|---|
 | `simulation`, **1 of 2** copies | Nothing at all | The realtime service retries a failed physics request, and the retry lands on the healthy copy |
-| `simulation` (all) | Planets freeze and a banner says physics is unavailable. Saving and loading scenarios still work. On restore: "Physics service is back (it was down for N s)" | The realtime service notices the failure once and keeps the session alive |
-| `realtime` | The live view disconnects and the banner says it is reconnecting every 2 s. Login and scenarios still work | Live sessions are independent of the REST services |
+| `simulation` (all) | The planets **keep orbiting**: a banner says the app is running on backup physics (gravity only, no collisions or black-hole tides). Saving and loading scenarios still work. On restore: "The physics service is back after N s down. Full physics again." | Graceful degradation: the realtime service switches to its own small gravity integrator and checks once a second whether the physics service is back |
+| `realtime` | The status pill switches to **local** and the simulation **keeps running in the browser** on the same backup physics (play, pause and speed still work). When the service is back, the browser hands over its current state and the live session carries on from there instead of restarting. Login and scenarios keep working | The browser has a copy of the backup integrator; live sessions are independent of the REST services |
 | `scenarios` | The saved-scenario list shows "unavailable" and saving fails. The simulation keeps running | |
-| `agent` | The AI chat says the agent is unavailable. Everything else works normally | |
+| `agent` | The AI chat says the assistant is unavailable. Everything else works normally | |
 | `stats` | Only the admin stats disappear. On restore the numbers catch up, including the requests made during the outage | Usage events wait in Kafka until the stats service reads them again: nothing is lost |
 | **Slow** `simulation` | The animation gets choppy, but nothing breaks | The realtime service skips frames while one is still computing |
 
@@ -363,15 +363,18 @@ docker-compose.yml     Whole stack locally
 
 ## AI agent setup (Amazon Bedrock)
 
-By default the agent runs in **offline mode**: a rule-based parser that understands the common requests.
-It uses no AI model and costs nothing. Amazon Bedrock is opt-in because it is billed per message.
+By default the agent runs in **demo mode**: a built-in, rule-based assistant that understands common requests
+("make the Sun twice as heavy", "throw an asteroid at Mars") and questions about the simulation. It uses no AI
+model and costs nothing, and the chat panel says so. A real LLM plugs into the same chat and the same actions:
+any AWS account with Amazon Bedrock model access can switch it on (Bedrock is billed per message, which is why
+it is opt-in; AWS Academy / Learner Lab accounts usually don't include Bedrock).
 To use Claude on Amazon Bedrock:
 1. In the AWS console, open **Amazon Bedrock → Model access** and enable an Anthropic Claude model (the default is Claude 3 Haiku).
 2. Locally: put `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN` for temporary credentials) in `.env`, then `docker compose up --build`.
    On EKS: give the node role the `bedrock:InvokeModel` permission, or put the keys in the `solar-secrets` secret.
 3. Set `AGENT_MODE=bedrock`. Optional: `BEDROCK_MODEL_ID` to pick another model.
 
-The chat panel shows which mode answered. If Bedrock fails, the agent automatically answers in offline mode and says why.
+The chat panel shows which mode answered. If Bedrock fails, the agent automatically answers in demo mode and says why.
 
 ## Configuration
 

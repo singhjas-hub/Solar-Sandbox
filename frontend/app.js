@@ -6,6 +6,7 @@ import { CSS2DRenderer, CSS2DObject } from "three/addons/renderers/CSS2DRenderer
 import { createSky } from "./sky.js";
 import { buildBodyModel, isBeltAsteroid } from "./bodies.js";
 import { createFx } from "./fx.js";
+import { backupStep } from "./backup-physics.js";
 
 const G = 2.959122082855911e-4;      // AU^3 / (Msun day^2), same as the physics service
 const EARTH_MASS = 3.003e-6;          // in solar masses
@@ -546,7 +547,17 @@ const holeMaterial = new THREE.ShaderMaterial({
     float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
     float noise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
       return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y); }
-    float fbm(vec2 p) { return noise(p) * 0.5 + noise(p * 2.03 + 7.1) * 0.3 + noise(p * 4.1 + 3.7) * 0.2; }
+    float hash3(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+    float noise3(vec3 p) { vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+      return mix(mix(mix(hash3(i), hash3(i + vec3(1, 0, 0)), f.x), mix(hash3(i + vec3(0, 1, 0)), hash3(i + vec3(1, 1, 0)), f.x), f.y),
+                 mix(mix(hash3(i + vec3(0, 0, 1)), hash3(i + vec3(1, 0, 1)), f.x), mix(hash3(i + vec3(0, 1, 1)), hash3(i + vec3(1, 1, 1)), f.x), f.y), f.z); }
+    // gas streaks: stretched along the orbit (low frequency around, high frequency across), seamless all the way round
+    float streaks(float ang, float x) {
+      vec3 p = vec3(cos(ang) * 2.2, sin(ang) * 2.2, x * 2.4);
+      float v = 0.0, a = 0.5;
+      for (int o = 0; o < 5; o++) { v += a * noise3(p); p = p * vec3(1.9, 1.9, 2.3) + 3.1; a *= 0.55; }
+      return v;
+    }
     // colour of hot gas by temperature: deep red -> orange -> white -> blue-white
     vec3 blackbody(float t) { t = max(t, 0.0);
       return vec3(clamp(t * 1.8, 0.0, 1.6), clamp(t * t * 1.1, 0.0, 1.5), clamp(t * t * t * 0.8, 0.0, 2.0)); }
@@ -579,7 +590,7 @@ const holeMaterial = new THREE.ShaderMaterial({
         minR = min(minR, r);
         if (r < 1.0) { captured = true; break; }                       // crossed the event horizon
         if (r > RB + 0.5 && dot(pos, vel) > 0.0) break;                 // escaped
-        float dl = clamp(0.07 * r, 0.015, 3.0);
+        float dl = clamp(r * mix(0.05, 0.16, smoothstep(2.5, 12.0, r)), 0.015, 4.0);   // fine steps only near the hole
         vec3 nv = vel - 1.5 * h2 * pos / pow(r, 5.0) * dl;
         vec3 np = pos + nv * dl;
         float s0 = dot(pos, N), s1 = dot(np, N);
@@ -589,16 +600,15 @@ const holeMaterial = new THREE.ShaderMaterial({
           if (x > RIN && x < ROUT) {
             float phi = atan(dot(pc, V), dot(pc, U));
             float swirl = phi - time * 2.4 * pow(x, -1.5) * 3.0;        // inner gas laps the outer gas
-            vec2 q = vec2(cos(swirl), sin(swirl)) * x;
-            float turb = fbm(q * 0.7 + vec2(0.0, x * 0.4));
-            float fine = fbm(q * 2.6 + turb * 2.0);
-            float lanes = 0.72 + 0.28 * sin(x * 2.6 + turb * 6.0 + fine * 2.0); // dark lanes and bright filaments
+            float turb = streaks(swirl, x);
+            float fine = streaks(swirl * 3.0 + 1.7, x * 2.7 + turb);
+            float lanes = 0.6 + 0.4 * smoothstep(0.25, 0.75, sin(x * 3.1 + turb * 7.0) * 0.5 + 0.5); // dark lanes, bright filaments
             float temp = pow(RIN / x, 0.75) * pow(max(1.0 - sqrt(RIN / x), 0.0), 0.25) * 2.0;
             vec3 vdir = normalize(cross(N, pc));
             float beta = min(sqrt(0.5 / x), 0.7), gam = inversesqrt(1.0 - beta * beta);
             float delta = 1.0 / (gam * (1.0 - beta * dot(vdir, -normalize(nv))));   // Doppler factor
             float shift = delta * sqrt(1.0 - 1.0 / x);                   // ... times gravitational redshift
-            float dens = smoothstep(RIN, RIN + 0.7, x) * (1.0 - smoothstep(ROUT * 0.5, ROUT, x)) * (0.3 + 0.7 * turb + 0.35 * fine) * lanes;
+            float dens = smoothstep(RIN, RIN + 0.5, x) * (1.0 - smoothstep(ROUT * 0.5, ROUT, x)) * (0.2 + 0.8 * turb + 0.6 * fine) * lanes;
             float a = clamp(dens * 1.1, 0.0, 0.96);
             disk += tr * a * blackbody(temp * shift) * pow(shift, 3.0) * (0.9 + 2.5 * boost);
             tr *= 1.0 - a;
@@ -712,9 +722,10 @@ function renderLensed(holes) {
 // ------------------------------------------------------------------ adaptive resolution
 // If frames take too long (a big window, huge planets filling the screen, a ray-traced black hole),
 // draw fewer pixels and let the browser scale them up; go back up when there is time to spare.
-const MAX_RATIO = Math.min(devicePixelRatio, 2), MIN_RATIO = Math.min(0.6, MAX_RATIO);
+const MAX_RATIO = Math.min(devicePixelRatio, 2), MIN_RATIO = Math.min(MAX_RATIO, Math.max(1, MAX_RATIO * 0.75)); // never blurrier than 1x
 let pixelRatio = MAX_RATIO, perfTime = 0, perfFrames = 0;
 function adaptResolution(dt) {
+  if (document.hidden || dt >= 0.1) { perfTime = 0; perfFrames = 0; return; } // a hidden or throttled tab says nothing about speed
   perfTime += dt; perfFrames++;
   if (perfTime < 1.5) return;
   const avg = perfTime / perfFrames; perfTime = 0; perfFrames = 0;
@@ -866,8 +877,29 @@ function setIssue(key, text) {
   $("banner").classList.toggle("hidden", issues.size === 0);
 }
 function physicsStatus(msg) {
-  if (msg.ok) { setIssue("simulation", null); toast(`The physics service is back after ${(msg.down_ms / 1000).toFixed(1)} s down.`, 5000, "success", "Service restored"); }
-  else setIssue("simulation", "Physics service unavailable: the simulation is frozen until it comes back. Saved scenarios still work.");
+  if (msg.ok) { setIssue("simulation", null); toast(`The physics service is back after ${(msg.down_ms / 1000).toFixed(1)} s down. Full physics again.`, 5000, "success", "Service restored"); }
+  else setIssue("simulation", "Physics service down: the realtime service keeps the planets moving on its backup physics (gravity only: no collisions or black-hole tides) until it comes back.");
+}
+
+// ------------------------------------------------------------------ running on our own (realtime service down)
+// If the live connection drops, the browser keeps the simulation going with the same backup physics,
+// and when the connection is back it hands its current state to the server, so nothing restarts.
+let local = null, localTimer = null;
+function startLocal() {
+  if (local || !lastBodies.length) return;
+  local = { bodies: lastBodies, t: state.t };
+  localTimer = setInterval(() => {
+    if (!state.running) return;
+    const r = backupStep(local.bodies, speedValue() / 20);
+    local.bodies = r.bodies; local.t += r.elapsed;
+    applyFrame({ type: "frame", t: local.t, running: true, daysPerSecond: speedValue(), bodies: local.bodies, events: [], backup: true });
+  }, 50);
+}
+function stopLocal() { clearInterval(localTimer); const l = local; local = null; return l; }
+function localCommand(msg) { // what still works while running locally
+  if (msg.type === "play" || msg.type === "pause") { state.running = msg.type === "play"; $("btn-play").textContent = state.running ? "Pause" : "Play"; return; }
+  if (msg.type === "speed") return;
+  toast("The live service is down, so only play, pause and speed work for now. Everything else is back once it reconnects.", 5000, "warn");
 }
 
 // ------------------------------------------------------------------ WebSocket session
@@ -880,12 +912,23 @@ function connect() {
     if (issues.has("realtime")) { toast("Live connection restored.", 4500, "success", "Service restored"); setIssue("realtime", null); } };
   ws.onclose = () => {
     $("conn").textContent = "offline"; $("conn").classList.remove("ok");
-    if (auth.token && state.ws === ws) setIssue("realtime", "Live simulation connection lost (realtime service unreachable): reconnecting every 2 s…");
+    if (auth.token && state.ws === ws) {
+      setIssue("realtime", "Live service unreachable: the simulation keeps running in your browser on backup physics (gravity only). Reconnecting every 2 s…");
+      startLocal();
+      if (local) $("conn").textContent = "local";
+    }
     if (auth.token && state.ws === ws) setTimeout(connect, 2000);
   };
   ws.onmessage = (m) => {
     const msg = JSON.parse(m.data);
-    if (msg.type === "hello") { send({ type: "speed", daysPerSecond: speedValue() }); send({ type: "load", preset: state.preset }); send({ type: "play" }); }
+    if (msg.type === "hello") {
+      const resumed = stopLocal();
+      send({ type: "speed", daysPerSecond: speedValue() });
+      if (resumed) { // carry on from where the browser got to
+        send({ type: "load", bodies: resumed.bodies, t: resumed.t, resume: true });
+        send({ type: state.running ? "play" : "pause" });
+      } else { send({ type: "load", preset: state.preset }); send({ type: "play" }); }
+    }
     else if (msg.type === "frame") applyFrame(msg);
     else if (msg.type === "event" && msg.event.type === "launched") toast(`${msg.event.name} is on its way to ${msg.event.target}. Impact in ${msg.event.impact_in_days} days.`, 5000, "impact", "Launched");
     else if (msg.type === "status") physicsStatus(msg);
@@ -895,6 +938,7 @@ function connect() {
 
 function send(msg) {
   if (state.ws && state.ws.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify(msg));
+  else if (local) localCommand(msg);
   else toast("Not connected to the simulation yet");
 }
 
@@ -1176,14 +1220,28 @@ async function askAgent(message) {
     agentHistory.push({ role: "user", text: message }, { role: "assistant", text: r.reply });
     const acts = r.actions.map((a) => a.action.replace(/_/g, " ") + (a.name || a.target || a.preset ? `: ${a.name || a.target || a.preset}` : "")).join(" · ");
     agentMessage("ai", r.reply, acts ? `actions: ${acts}` : r.note || "");
-    $("agent-mode").textContent = r.mode === "bedrock" ? "Amazon Bedrock" : "offline mode";
-    $("agent-mode").className = `pill ${r.mode === "bedrock" ? "ok" : "slow"}`;
+    showAgentMode(r.mode);
     r.actions.forEach((a, i) => setTimeout(() => applyAgentAction(a), i * 150));
   } catch (e) {
     agentMessage("ai", `The AI agent is unavailable right now (${e.message}). Everything else keeps working.`);
   }
 }
-$("btn-agent").onclick = () => { $("agent-panel").classList.toggle("hidden"); if (!$("agent-panel").classList.contains("hidden")) $("agent-input").focus(); };
+$("btn-agent").onclick = () => {
+  $("agent-panel").classList.toggle("hidden");
+  if ($("agent-panel").classList.contains("hidden")) return;
+  $("agent-input").focus();
+  api("GET", "/api/agent/capabilities").then((c) => showAgentMode(c.mode)).catch(() => {});
+};
+// Which "brain" answers: the free built-in assistant, or a real LLM (Claude on Amazon Bedrock)
+function showAgentMode(mode) {
+  const llm = mode === "bedrock";
+  $("agent-mode").textContent = llm ? "Amazon Bedrock" : "demo mode";
+  $("agent-mode").className = `pill ${llm ? "ok" : "slow"}`;
+  $("agent-note").classList.toggle("hidden", llm);
+  $("agent-note").innerHTML = "Answers come from a built-in demo assistant (free, no LLM). It understands common requests and " +
+    "questions about the simulation. On AWS, an account with <b>Amazon Bedrock</b> model access can plug in a real LLM (Claude) " +
+    "by setting <code>AGENT_MODE=bedrock</code> on the agent service: same chat, same actions.";
+}
 $("btn-agent-close").onclick = () => $("agent-panel").classList.add("hidden");
 $("agent-form").onsubmit = (e) => { e.preventDefault(); askAgent($("agent-input").value); };
 $("agent-suggestions").addEventListener("click", (e) => { if (e.target.classList.contains("chip")) askAgent(e.target.textContent); });
@@ -1204,6 +1262,7 @@ $("btn-logout").onclick = () => logout();
 
 function logout() {
   auth.token = null; localStorage.clear();
+  stopLocal();
   const ws = state.ws; state.ws = null; if (ws) ws.close();
   for (const name of [...visuals.keys()]) removeVisual(name);
   ["topbar", "controls", "inspector", "hint"].forEach((id) => $(id).classList.add("hidden"));
