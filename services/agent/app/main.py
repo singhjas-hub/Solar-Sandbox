@@ -152,7 +152,8 @@ async def chat(request: Request):
 
 
 async def capabilities(_: Request):
-    return JSONResponse({"tools": [{"name": t["name"], "description": t["description"]} for t in TOOLS], "scenarios": PRESETS})
+    return JSONResponse({"tools": [{"name": t["name"], "description": t["description"]} for t in TOOLS], "scenarios": PRESETS,
+                         "mode": "bedrock" if bedrock_enabled() else "offline", "model": MODEL_ID if bedrock_enabled() else None})
 
 
 async def prom(_: Request):
