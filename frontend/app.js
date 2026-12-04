@@ -181,6 +181,7 @@ function applyFrame(msg) {
   // a scenario can choose its own playback speed (e.g. slow motion for the supermassive black hole)
   if (msg.daysPerSecond && Math.abs(msg.daysPerSecond - speedValue()) / msg.daysPerSecond > 0.08) {
     $("speed").value = ((Math.log10(msg.daysPerSecond) + 1) / 4.56) * 100;
+    effSamples.length = 0;
     $("speed-label").textContent = `${speedValue()} days/s`;
   }
   // the server slows a heavy scene down rather than stutter: show the speed it really reaches

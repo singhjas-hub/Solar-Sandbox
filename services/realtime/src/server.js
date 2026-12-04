@@ -100,7 +100,14 @@ async function handleCommand(session, msg) {
       const preset = msg.preset ? await callSimulationWithRetry("GET", `/presets/${encodeURIComponent(msg.preset)}`, null, session.rid) : null;
       const bodies = preset ? preset.bodies : msg.bodies;
       if (!Array.isArray(bodies) || !bodies.length) throw new Error("nothing to load");
-      if (preset && preset.speed) session.daysPerSecond = preset.speed; // e.g. slow motion for the supermassive black hole
+      // A preset can pick its own playback speed (e.g. slow motion for the supermassive black hole).
+      // Remember the user's speed, and give it back when they load something without its own speed.
+      if (preset && preset.speed) {
+        if (!session.presetSpeed) session.userSpeed = session.daysPerSecond;
+        session.daysPerSecond = preset.speed; session.presetSpeed = true;
+      } else if (session.presetSpeed) {
+        session.daysPerSecond = session.userSpeed || 30; session.presetSpeed = false;
+      }
       session.bodies = bodies.map(cleanBody); session.t = 0; session.trailReset = true;
       session.epoch++; // any frame still being computed belongs to the old scenario: drop it
       session.msPerDay = 0; // a new scene: learn its cost again
@@ -138,7 +145,9 @@ async function handleCommand(session, msg) {
       break;
     case "play": session.running = true; break;
     case "pause": session.running = false; break;
-    case "speed": session.daysPerSecond = Math.max(0.1, Math.min(3650, Number(msg.daysPerSecond) || 30)); break;
+    case "speed": // the user chose a speed: it is theirs now, even inside a slow-motion preset
+      session.daysPerSecond = Math.max(0.1, Math.min(3650, Number(msg.daysPerSecond) || 30));
+      session.presetSpeed = false; session.userSpeed = session.daysPerSecond; break;
     case "collisions": // mode: "visible" (what you see touching collides), "real" (true sizes) or "off"
       session.collisionMode = msg.mode || (msg.enabled === false ? "off" : "visible");
       break;
