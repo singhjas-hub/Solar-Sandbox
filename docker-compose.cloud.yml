@@ -1,0 +1,18 @@
+# Extra settings for running on a cloud server (used by scripts/ec2-user-data.sh):
+#   docker compose -f docker-compose.yml -f docker-compose.cloud.yml up -d --build
+# - the app is also served on port 80, so it opens at http://<server address>
+# - every container restarts by itself after a crash or when the server is stopped and started again
+x-restart: &restart
+  restart: unless-stopped
+
+services:
+  postgres: *restart
+  kafka: *restart
+  simulation: *restart
+  scenarios: *restart
+  stats: *restart
+  realtime: *restart
+  agent: *restart
+  gateway:
+    <<: *restart
+    ports: ["80:8080"]

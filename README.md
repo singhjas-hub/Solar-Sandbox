@@ -132,6 +132,25 @@ export INTERNAL_TOKEN=dev STATS_URL=http://localhost:8103
 ```
 </details>
 
+## Deploy to AWS (one EC2 instance)
+
+The quickest way to run it in the cloud, and it fits the AWS Free plan: the whole app on one virtual server with
+Docker Compose.
+
+1. EC2 console → **Launch instance**: **Ubuntu Server 24.04**, instance type **m7i-flex.large** (2 vCPU, 8 GB,
+   free-plan eligible; billed against the credits, about $2 a day, nothing while stopped), storage **30 GB gp3**.
+2. Network settings → allow **HTTP (port 80)** from anywhere. SSH isn't needed (use **EC2 Instance Connect** in
+   the console if you want a terminal).
+3. Advanced details → **User data**: paste [`scripts/ec2-user-data.sh`](scripts/ec2-user-data.sh) after changing
+   the admin password at the top. It installs Docker, clones the repo, generates random secrets and starts every
+   service with [`docker-compose.cloud.yml`](docker-compose.cloud.yml) (port 80, automatic restarts).
+4. After 5-10 minutes open `http://<public IPv4 address>`. Progress: `sudo tail -f /var/log/solar-setup.log`.
+
+Updating after a `git push`: connect with Instance Connect and run `sudo solar-update`.
+Load test the cloud copy: `python loadtest/loadtest.py --url http://<public IP> --levels 1,5,10,25,50 --duration 20`.
+**Stop** the instance when you're not using it (the app comes back by itself on start; the public IP changes unless
+you attach an Elastic IP), and **terminate** it when the course is done.
+
 ## Deploy to AWS (EKS)
 
 Tools needed: AWS CLI (configured with `aws configure`), `eksctl`, `kubectl`, Docker.
