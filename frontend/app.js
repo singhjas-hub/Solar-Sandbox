@@ -4,7 +4,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { CSS2DRenderer, CSS2DObject } from "three/addons/renderers/CSS2DRenderer.js";
 import { createSky } from "./sky.js";
-import { buildBodyModel, isBeltAsteroid } from "./bodies.js";
+import { buildBodyModel, isBeltAsteroid, pieceBatch, updatePieceBatch } from "./bodies.js";
 import { createFx } from "./fx.js";
 import { backupStep } from "./backup-physics.js";
 
@@ -63,6 +63,7 @@ controls.zoomSpeed = 1.8;
 
 scene.add(new THREE.AmbientLight(0xffffff, 0.07));
 const sky = createSky(scene);
+scene.add(pieceBatch); // every shredded piece and bit of debris, drawn in two calls
 // Fixed pool of star lights (assigned to the heaviest stars every frame). The number of lights in
 // a three.js scene must not change, or every material is recompiled: a big stutter mid-collision.
 const starLights = [0, 1, 2, 3].map(() => { const l = new THREE.PointLight(0xffffff, 0, 0, 0); scene.add(l); return l; });
@@ -684,14 +685,23 @@ function renderLensed(holes) {
   if (sceneTarget.width !== _size.x || sceneTarget.height !== _size.y) sceneTarget.setSize(_size.x, _size.y);
   best.group.visible = false; // the ray tracer draws this hole itself
   // background for bent light: refresh the cube map every few frames (or straight away for a new hole)
-  if (cubeHole !== best || ++cubeFrame >= 3) {
+  if (cubeHole !== best || ++cubeFrame >= 4) {
     cubeFrame = 0; cubeHole = best;
+    // the background seen through bent light only needs the sky, stars and planets: leaving out
+    // asteroids, debris, trails and effects saves thousands of draw calls per update
+    const hidden = [pieceBatch];
+    for (const v of visuals.values()) {
+      if (v.trail.visible) hidden.push(v.trail);
+      if (v.belt || ["asteroid", "comet", "fragment", "debris"].includes(v.body.type)) hidden.push(v.group);
+    }
+    hidden.forEach((o) => { o.userData._vis = o.visible; o.visible = false; });
     cubeCamera.position.copy(pos);
     // leave out what is right next to the hole (its own explosions and shredded pieces would fill the view)
     for (const c of cubeCamera.children) if (c.near !== 12 * rs) { c.near = 12 * rs; c.updateProjectionMatrix(); }
     sky.update(cubeCamera, clock.elapsedTime); // centre the sky on the hole for this render
     cubeCamera.update(renderer, scene);
     sky.update(camera, clock.elapsedTime);
+    hidden.forEach((o) => { o.visible = o.userData._vis; });
   }
   renderer.setRenderTarget(sceneTarget);
   renderer.render(scene, camera);
@@ -757,7 +767,7 @@ function animate() {
     if (ring) ring.lookAt(camera.position);
     // asteroids only get a name tag when selected, so the belt doesn't bury the planets in labels
     v.label.visible = showLabels && (v.body.type !== "asteroid" || selected === v.body.name);
-    v.trail.visible = showTrails && (!v.belt || v.showTrail);
+    v.trail.visible = showTrails && (!v.belt || v.showTrail) && !v.model.piece; // pieces: hundreds of trails would just be noise
     v.model.update(dt, v.flare || 0);
     if (v.flare > 0) v.flare = Math.max(0, v.flare - dt / 7);
     if (v.heat > 0) { // red-hot after an impact, cooling down over ~4 seconds
@@ -777,6 +787,8 @@ function animate() {
   }
   fly(dt);
   fx.update(dt);
+  renderer.getDrawingBufferSize(_size);
+  updatePieceBatch(camera, _size.y);
   if (tracked) {
     const v = visuals.get(tracked);
     if (!v) stopTracking();

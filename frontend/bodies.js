@@ -157,24 +157,81 @@ function beltDot() {
   return p;
 }
 
-// Fragments (from spaghettification) and impact debris: small glowing blobs, cheap to draw
+// Fragments (from spaghettification) and impact debris: small glowing blobs.
+// A black hole can shred bodies into hundreds of pieces. Drawn one by one (a mesh plus a glow each)
+// that is hundreds of draw calls per frame, which is what made the GPU struggle. Instead every piece
+// is drawn by two shared objects: one instanced mesh for the blobs and one point cloud for the glows.
+// Each piece keeps its own (invisible) group, so positions, stretching, clicking and labels work as before.
+const MAX_BATCH = 512;
 const pieceGeometry = new THREE.IcosahedronGeometry(1, 1);
-const pieceMaterials = new Map();
-function pieceModel(body) {
-  const key = `${body.type}:${body.color}`;
-  if (!pieceMaterials.has(key)) {
-    const c = new THREE.Color(body.color);
-    pieceMaterials.set(key, new THREE.MeshBasicMaterial({ color: body.type === "debris" ? new THREE.Color(0xffb070) : c.clone().lerp(new THREE.Color(0xffc080), 0.35) }));
+const batchMembers = new Set();
+const pieceMesh = new THREE.InstancedMesh(pieceGeometry, new THREE.MeshBasicMaterial({ color: 0xffffff }), MAX_BATCH);
+pieceMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+pieceMesh.setColorAt(0, new THREE.Color()); // creates the per-instance colour buffer
+pieceMesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+pieceMesh.frustumCulled = false; pieceMesh.count = 0;
+pieceMesh.raycast = () => {}; // clicks go to each piece's own proxy mesh
+const glowGeo = new THREE.BufferGeometry();
+glowGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(MAX_BATCH * 3), 3).setUsage(THREE.DynamicDrawUsage));
+glowGeo.setAttribute("color", new THREE.BufferAttribute(new Float32Array(MAX_BATCH * 3), 3).setUsage(THREE.DynamicDrawUsage));
+glowGeo.setAttribute("size", new THREE.BufferAttribute(new Float32Array(MAX_BATCH), 1).setUsage(THREE.DynamicDrawUsage));
+const glowMat = new THREE.ShaderMaterial({
+  uniforms: { map: { value: null }, scale: { value: 500 } },
+  vertexShader: `#include <common>
+    #include <logdepthbuf_pars_vertex>
+    attribute float size; varying vec3 vColor; uniform float scale;
+    void main() { vColor = color; vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      gl_PointSize = min(size * scale / -mv.z, 512.0); gl_Position = projectionMatrix * mv;
+      #include <logdepthbuf_vertex>
+    }`,
+  fragmentShader: `#include <logdepthbuf_pars_fragment>
+    uniform sampler2D map; varying vec3 vColor;
+    void main() {
+      #include <logdepthbuf_fragment>
+      vec4 t = texture2D(map, gl_PointCoord); gl_FragColor = vec4(vColor * t.rgb, t.a * 0.8); }`,
+  vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+});
+const pieceGlows = new THREE.Points(glowGeo, glowMat);
+pieceGlows.frustumCulled = false; pieceGlows.raycast = () => {};
+export const pieceBatch = new THREE.Group();
+pieceBatch.add(pieceMesh, pieceGlows);
+const _wp = new THREE.Vector3(), _ws = new THREE.Vector3(), _wq = new THREE.Quaternion();
+// call once per frame, after the pieces have moved
+export function updatePieceBatch(camera, drawingHeight) {
+  glowMat.uniforms.map.value ||= getGlowTexture();
+  glowMat.uniforms.scale.value = drawingHeight / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
+  const pos = glowGeo.attributes.position.array, col = glowGeo.attributes.color.array, size = glowGeo.attributes.size.array;
+  let i = 0;
+  for (const m of batchMembers) {
+    if (i >= MAX_BATCH) break;
+    if (!m.root.parent) continue;
+    m.mesh.updateWorldMatrix(true, false);
+    pieceMesh.setMatrixAt(i, m.mesh.matrixWorld);
+    pieceMesh.setColorAt(i, m.color);
+    m.mesh.matrixWorld.decompose(_wp, _wq, _ws);
+    pos[i * 3] = _wp.x; pos[i * 3 + 1] = _wp.y; pos[i * 3 + 2] = _wp.z;
+    col[i * 3] = m.glow.r; col[i * 3 + 1] = m.glow.g; col[i * 3 + 2] = m.glow.b;
+    size[i] = 4 * Math.max(_ws.x, _ws.y, _ws.z);
+    i++;
   }
+  pieceMesh.count = i;
+  pieceMesh.instanceMatrix.needsUpdate = true;
+  if (pieceMesh.instanceColor) pieceMesh.instanceColor.needsUpdate = true;
+  glowGeo.setDrawRange(0, i);
+  for (const a of ["position", "color", "size"]) glowGeo.attributes[a].needsUpdate = true;
+}
+const proxyMaterial = new THREE.MeshBasicMaterial({ visible: false });
+function pieceModel(body) {
+  const c = new THREE.Color(body.color);
+  const color = body.type === "debris" ? new THREE.Color(0xffb070) : c.clone().lerp(new THREE.Color(0xffc080), 0.35);
+  const glow = body.type === "debris" ? new THREE.Color(0xff9040) : c.clone().lerp(new THREE.Color(0xffaa55), 0.5);
   const root = new THREE.Group(), stretch = new THREE.Group(), tiltGroup = new THREE.Group();
-  const mesh = new THREE.Mesh(pieceGeometry, pieceMaterials.get(key));
+  const mesh = new THREE.Mesh(pieceGeometry, proxyMaterial); // invisible stand-in: position, size and clicks
   mesh.userData.name = body.name;
   tiltGroup.add(mesh); stretch.add(tiltGroup); root.add(stretch);
-  const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: getGlowTexture(), color: body.type === "debris" ? 0xff9040 : new THREE.Color(body.color).lerp(new THREE.Color(0xffaa55), 0.5),
-    transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending, depthWrite: false }));
-  glow.scale.setScalar(4);
-  tiltGroup.add(glow);
-  return { root, stretch, mesh, tiltGroup, update() {}, dispose() { glow.material.dispose(); } };
+  const member = { root, mesh, color, glow };
+  batchMembers.add(member);
+  return { root, stretch, mesh, tiltGroup, piece: true, update() {}, dispose() { batchMembers.delete(member); } };
 }
 
 // Black hole: a perfectly black event horizon, a thin bright photon ring, a hot turbulent accretion
