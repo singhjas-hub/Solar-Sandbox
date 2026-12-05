@@ -294,6 +294,26 @@ different simulation pods answered, which shows load balancing across replicas. 
 with `--levels 1,10,25,50,100,150` while `kubectl get hpa -w` shows pods being added, then compare with
 `kubectl scale deployment simulation --replicas=1` and the HPA removed.
 
+### Load test results (AWS, one m7i-flex.large instance)
+
+Run on 2026-12-04 against the EC2 deployment from a home connection, 20 seconds per level. Full data and chart:
+[`loadtest/results/2026-12-04-aws-ec2/`](loadtest/results/2026-12-04-aws-ec2/).
+
+| Concurrent users | Requests | Errors | Throughput (req/s) | p50 (ms) | p95 (ms) | p99 (ms) |
+|---|---|---|---|---|---|---|
+| 1 | 369 | 0 | 18.4 | 52 | 67 | 90 |
+| 5 | 655 | 0 | 32.5 | 152 | 202 | 232 |
+| 10 | 691 | 0 | 34.2 | 287 | 427 | 498 |
+| 25 | 775 | 0 | 37.6 | 652 | 832 | 962 |
+| 50 | 782 | 0 | 37.2 | 1319 | 1458 | 1874 |
+
+No request failed at any level. Throughput levels off at about 37 requests per second because the physics steps
+are CPU-bound and the instance has 2 vCPUs: past that point extra users wait in line, so latency grows roughly
+linearly with load instead of requests failing. The simulation service is stateless, so the fix is more copies of it
+(Kubernetes HPA on EKS, or a bigger instance), not code changes.
+
+![Load test latency and throughput](loadtest/results/2026-12-04-aws-ec2/latency.png)
+
 ## Performance
 
 - **Physics.** Each request runs hundreds of small steps. Body properties are worked out once per request, not
